@@ -1,76 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CHECKOUT_SOURCES, checkoutDestination, cloudMenuSublabel, createCloudAccountClient, createCloudAccountStore, cloudOrigin, cloudPlanSnapshot, CLOUD_ORIGIN } from "./cloud-account.mjs";
+import nativeText from "./native-text.cjs";
+import { accessToken, fixture, until } from "./fixtures/cloud-account.mjs";
+import { cancelSurvey, CHECKOUT_SOURCES, checkoutDestination, cloudMenuSublabel, createCloudAccountStore, cloudOrigin, cloudPlanSnapshot, CLOUD_ORIGIN } from "./cloud-account.mjs";
 
-const accessToken = `omc_${"T".repeat(43)}`;
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function until(check) { for (let i = 0; i < 200; i++) { if (check()) return; await sleep(5); } assert.fail("Fixture did not reach the expected state"); }
-async function fixture(t, options = {}) {
-  const f = { now: 1_800_000_000_000, requests: [], browsers: [], states: [], saved: null, approved: false, revoked: false,
-    sessionStatus: 200, invalidIdentity: false, invalidEntitlement: false, badUrl: false, failWrite: false, slowToken: null,
-    entitlement: { plan: "free", status: "inactive", expiresAt: null, version: 0 }, timer: null, delay: null, cloud: undefined, expiresIn: 600,
-    disk: { status: 404, body: "<!doctype html>not here" }, x: { status: 404, body: { error: "unsupported" } }, pages: { status: 404, body: { error: "unsupported" } }, sessionPage: null, sessionError: null, tokenPage: null, publicConfig: { status: 404, body: { error: "not_found" } },
-    offer: undefined, checkout: { status: 404, body: "<!doctype html>not here" }, interest: { status: 200, body: { ok: true } },
-    upgradePreview: { status: 404, body: { error: "not_found" } }, upgrade: { status: 404, body: { error: "not_found" } }, teams: undefined, teamPairing: { status: 404, body: { error: "not_found" } }, moved: { status: 404, body: { error: "not_found" } }, moveStatus: { status: 404, body: { error: "not_found" } } };
-  const identity = () => ({ cloudContractVersion: 1, expiresAt: f.now + 86400_000, device: { id: "fixture-device" }, account: { id: "fixture-account", email: "person@example.test" } });
-  const server = createServer(async (req, res) => {
-    let body = ""; for await (const chunk of req) body += chunk;
-    f.requests.push({ route: req.url, method: req.method, token: req.headers.authorization, version: req.headers["x-openmausbot-version"], body });
-    const send = (status, data) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(data)); };
-    if (req.url === "/api/cloud/desktop/authorize") return send(201, { cloudContractVersion: 1, deviceCode: "A".repeat(43), userCode: "ABCDE-FGHJK",
-      verificationUriComplete: f.badUrl ? "https://untrusted.example.test" : `${f.origin}/cloud/desktop?code=ABCDE-FGHJK`, expiresIn: f.expiresIn, interval: 5 });
-    if (req.url === "/api/public/config" && req.method === "GET") {
-      f.requests.at(-1).cookie = req.headers.cookie;
-      if (typeof f.publicConfig.body === "string") { res.writeHead(f.publicConfig.status, { "content-type": "text/html" }); return res.end(f.publicConfig.body); }
-      return send(f.publicConfig.status, f.publicConfig.body);
-    }
-    if (req.url === "/api/cloud/desktop/disk" && req.headers.authorization === `Bearer ${accessToken}`) {
-      if (typeof f.disk.body === "string") { res.writeHead(f.disk.status, { "content-type": "text/html" }); return res.end(f.disk.body); }
-      return send(f.disk.status, f.disk.body);
-    }
-    if (req.url === "/api/cloud/desktop/services/x" && req.headers.authorization === `Bearer ${accessToken}`) return send(f.x.status, f.x.body);
-    if (/^\/api\/cloud\/desktop\/teams\/[^/]+\/pairing$/.test(req.url) && req.method === "POST" && req.headers.authorization === `Bearer ${accessToken}`) return send(f.teamPairing.status, f.teamPairing.body);
-    if (req.url === "/api/cloud/desktop/services/pages" && req.headers.authorization === `Bearer ${accessToken}`) return send(f.pages.status, f.pages.body);
-    if (req.url === "/api/cloud/desktop/moved" && req.method === "POST" && req.headers.authorization === `Bearer ${accessToken}`) return send(f.moved.status, f.moved.body);
-    if (req.url === "/api/cloud/desktop/move-status" && req.method === "POST" && req.headers.authorization === `Bearer ${accessToken}`) return send(f.moveStatus.status, f.moveStatus.body);
-    for (const [route, answer] of [["/api/cloud/desktop/checkout", f.checkout], ["/api/cloud/desktop/interest", f.interest],
-      ["/api/cloud/desktop/upgrade/preview", f.upgradePreview], ["/api/cloud/desktop/upgrade", f.upgrade]]) {
-      if (req.url !== route || req.method !== "POST" || req.headers.authorization !== `Bearer ${accessToken}`) continue;
-      if (typeof answer.body === "string") { res.writeHead(answer.status, { "content-type": "text/html" }); return res.end(answer.body); }
-      return send(answer.status, answer.body);
-    }
-    if (req.url === "/api/cloud/desktop/token") {
-      if (f.tokenPage) { res.writeHead(f.tokenPage, { "content-type": "text/html" }); return res.end("<!doctype html>Just a moment"); }
-      if (f.slowToken) await f.slowToken;
-      return f.approved ? send(200, { ...identity(), accessToken }) : send(400, { error: "authorization_pending" });
-    }
-    if (req.url === "/api/cloud/desktop/session" && req.headers.authorization === `Bearer ${accessToken}`) {
-      if (req.method === "DELETE") { if (f.sessionPage) { res.writeHead(f.sessionPage, { "content-type": "text/html" }); return res.end("<!doctype html>Attention required"); } if (f.sessionStatus === 503) return send(503, { error: "unavailable" }); f.revoked = true; return send(200, { revoked: true }); }
-      if (f.revoked) return send(401, { error: "invalid_token" });
-      if (f.sessionPage) { res.writeHead(f.sessionPage, { "content-type": "text/html" }); return res.end("<!doctype html>Attention required"); }
-      if (f.sessionError) return send(f.sessionError.status, f.sessionError.body);
-      if (f.sessionStatus !== 200) return send(f.sessionStatus, { error: "unavailable" });
-      return send(200, { ...identity(), ...(f.invalidIdentity ? { account: { id: "someone-else", email: "other@example.test" } } : {}),
-        entitlement: f.invalidEntitlement ? { plan: "pro", status: "active" } : f.entitlement, ...(f.cloud === undefined ? {} : { cloud: f.cloud }),
-        ...(f.offer === undefined ? {} : { offer: f.offer }), ...(f.teams === undefined ? {} : { teams: f.teams }) });
-    }
-    send(404, { error: "not_found" });
-  });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  f.origin = `http://127.0.0.1:${server.address().port}`;
-  f.client = createCloudAccountClient({ origin: f.origin, fixture: true, deviceName: "Fixture computer", platform: "darwin", appVersion: "0.1.fixture", now: () => f.now,
-    store: { read: async () => f.saved, write: async value => { if (f.failWrite) throw new Error("fixture storage failure"); f.saved = structuredClone(value); } },
-    openBrowser: async url => { f.browsers.push(url); }, onState: state => f.states.push(state),
-    setTimer: (callback, delay) => { f.timer = callback; f.delay = delay; return 1; }, clearTimer: () => { f.timer = null; f.delay = null; }, ...options });
-  f.tick = () => { const callback = f.timer; assert.ok(callback); f.timer = null; callback(); };
-  f.connect = async () => { await f.client.begin(); f.approved = true; f.tick(); await until(() => f.client.state().status === "connected"); };
-  t.after(async () => { f.client.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-  return f;
-}
 
 test("Cloud origin is fixed; only explicit fixtures can use loopback", () => {
   assert.equal(cloudOrigin(), CLOUD_ORIGIN);
@@ -121,11 +57,12 @@ test("a failed check keeps the last verified answer (never a malformed one), say
   assert.deepEqual(state.lastPlan, { tier: "max", active: true });
 });
 
-test("a check that fails is asked again after 15 s, 30 s, then each minute", async t => {
-  const f = await fixture(t); await f.connect();
-  f.sessionStatus = 503; await f.client.refresh(); assert.equal(f.delay, 15_000);
-  for (const delay of [30_000, 60_000, 60_000]) { f.tick(); await until(() => f.timer); assert.equal(f.delay, delay); }
-  f.sessionStatus = 200; f.tick(); await until(() => f.timer);
+test("a check that fails while nobody looks is asked again after 15 s, 30 s, 1, 2 and 4 minutes, then every 5", async t => {
+  const f = await fixture(t, { attended: () => false }); await f.connect();
+  assert.equal(f.client.failingUntil(), 0); f.sessionStatus = 503; await f.client.refresh(); assert.equal(f.delay, 15_000);
+  assert.equal(f.client.failingUntil(), f.now + 15_000, "a caller that would read it sooner (the Cloud's page) is told when it is tried again");
+  for (const delay of [30_000, 60_000, 120_000, 240_000, 300_000, 300_000]) { f.tick(); await until(() => f.timer); assert.equal(f.delay, delay); }
+  f.sessionStatus = 200; f.tick(); await until(() => f.timer); assert.equal(f.client.failingUntil(), 0);
   f.sessionStatus = 503; f.tick(); await until(() => f.timer);
   assert.equal(f.delay, 15_000, "an answer starts the count again");
 });
@@ -185,6 +122,20 @@ test("a connection that fails while the Admin says My Cloud can't be reached say
   await assert.rejects(f.client.pairHome(), { message: "My Cloud hasn't answered for a few minutes. Nothing was lost, and we've been told." });
   f.cloud = { state: "ready", origin, pairingAvailable: true };
   await assert.rejects(f.client.pairHome(), { message: "Cloud request failed." });
+});
+
+test("a pairing refused while the Admin says why keeps its status; a 429 keeps its Retry-After and doesn't read the session again", async t => {
+  const f = await fixture(t); await f.connect();
+  const origin = "https://home-7f3k2.fly.dev", since = f.now - 6 * 60_000;
+  f.entitlement = { plan: "pro", tier: "pro", status: "active", expiresAt: f.now + 86_400_000, version: 1 };
+  f.cloud = { state: "ready", origin, pairingAvailable: true, unreachable: { cause: "host", since } };
+  await f.client.refresh();
+  f.pairing = { status: 503, body: { error: "unavailable" } };
+  await assert.rejects(f.client.pairHome(), (error) => error.status === 503 && /hosting provider/.test(error.message));
+  f.pairing = { status: 429, body: { error: "rate_limited" }, headers: { "retry-after": "120" } };
+  const reads = f.requests.filter(row => row.route === "/api/cloud/desktop/session").length;
+  await assert.rejects(f.client.pairHome(), (error) => error.status === 429 && error.retryAfter === 120);
+  assert.equal(f.requests.filter(row => row.route === "/api/cloud/desktop/session").length, reads, "the Admin's limit is not met with another request");
 });
 
 test("a free trial and its AI credit come with a verified session, for display only; an Admin without them changes nothing", async t => {
@@ -265,7 +216,7 @@ test("Dodo's own checkout page is the only checkout address ever opened", () => 
     assert.equal(checkoutDestination(url), null, String(url));
   }
   assert.equal(checkoutDestination("https://test.checkout.dodopayments.com/session/cks_123", { fixture: true }), "https://test.checkout.dodopayments.com/session/cks_123");
-  assert.deepEqual([...CHECKOUT_SOURCES], ["app_card", "app_howto", "app_menu", "app_settings", "app_routines", "app_pages", "update_popup", "app_onboarding"]);
+  assert.deepEqual([...CHECKOUT_SOURCES], ["app_card", "app_howto", "app_menu", "app_settings", "app_routines", "app_pages", "app_whats_new_pro", "app_whats_new_team", "app_onboarding", "update_popup"]);
 });
 
 test("signed in, a checkout is the Admin's for this account, opened in the browser only when it is Dodo's; then the session is asked every 3 seconds for 30 minutes", async t => {
@@ -585,14 +536,16 @@ test("sign-out durably forgets personal Cloud and revokes only its credential; o
 test("failed durable sign-out blocks reconnect until cleanup succeeds", async t => {
   const f = await fixture(t); await f.connect(); f.failWrite = true;
   assert.equal((await f.client.signOut()).message, "signout-storage-failed");
-  await assert.rejects(f.client.begin(), /Sign out/); assert.equal(f.client.state().entitlement, undefined);
+  const asked = f.requests.length, blocked = await f.client.begin();
+  assert.equal(blocked.status, "unavailable"); assert.equal(blocked.reset, true, "clearing it is offered");
+  assert.equal(f.requests.length, asked, "no sign-in starts"); assert.equal(f.client.state().entitlement, undefined);
   f.failWrite = false; await f.client.signOut(); assert.equal(f.saved, null);
 });
 
 test("startup restoration cannot race a new sign-in, and failed token persistence revokes the issued credential", async t => {
   let resolveRead;
   const f = await fixture(t, { store: { read: () => new Promise(resolve => { resolveRead = resolve; }), write: async () => {} } });
-  const restoring = f.client.start(); await assert.rejects(f.client.begin(), /Sign out/);
+  const restoring = f.client.start(); assert.equal((await f.client.begin()).message, "restoring");
   resolveRead(null); await restoring; assert.deepEqual(f.requests, []);
   const broken = await fixture(t); broken.failWrite = true; await broken.client.begin(); broken.approved = true; broken.tick();
   await until(() => broken.revoked); await until(() => broken.client.state().message === "signout-storage-failed");
@@ -668,13 +621,62 @@ test("a locked keychain never removes the saved Cloud sign-in: it is read again,
   lock.locked = true;
   assert.deepEqual(await f.client.start(), { status: "unavailable", message: "restore-failed" });
   assert.equal(f.delay, 15_000);
-  await assert.rejects(f.client.begin(), /Sign out/);
-  for (const delay of [30_000, 60_000, 60_000]) { f.tick(); await until(() => f.timer); assert.equal(f.delay, delay); }
+  assert.deepEqual(await f.client.begin(), { status: "unavailable", message: "restore-failed" });
+  assert.deepEqual(await f.client.emailStart("person@example.test"), { outcome: "blocked", reason: "saved" }, "no clearing offered yet");
+  assert.deepEqual(await f.client.resetSaved(), { status: "unavailable", message: "restore-failed" }, "nothing is cleared before it is offered");
+  // Read again at 0:15, 0:45, 1:45 and 2:45: three failed reads by 0:45, but clearing also waits for two minutes.
+  const offered = [];
+  for (const delay of [30_000, 60_000, 60_000, 60_000]) { f.now += f.delay; f.tick(); await until(() => f.timer); assert.equal(f.delay, delay); offered.push(f.client.state().reset === true); }
+  assert.deepEqual(offered, [false, false, false, true], "offered at the read at 2:45, not the third read at 0:45");
   assert.ok((await stat(file)).isFile(), "a locked sign-in is never removed");
-  assert.equal(f.states.filter(state => state.message === "restore-failed").length, 1, "said once, not on every try");
+  assert.deepEqual(f.states.filter(state => state.message === "restore-failed").map(state => state.reset ?? false), [false, true],
+    "said once, then once more when clearing it is offered, not on every try");
+  assert.deepEqual(await f.client.emailStart("person@example.test"), { outcome: "blocked", reason: "saved", reset: true });
+  assert.equal(f.requests.length, 0);
   lock.locked = false; f.tick();
   await until(() => f.client.state().status === "connected");
   assert.equal(f.client.state().account.email, "person@example.test");
+});
+
+test("Clear pressed while a read of the saved sign-in is under way: a read that opens it keeps it, and signs in", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "omb-cloud-clear-race-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "cloud-account.bin"), lock = { locked: true };
+  let gate = null;
+  const decrypt = async value => { await gate; return { shouldReEncrypt: false, result: Buffer.from(value).map(byte => byte ^ 0x55).toString() }; };
+  const f = await fixture(t, { store: electron43Store(file, lock, decrypt) });
+  await electron43Store(file).write(savedSignIn(f));
+  await f.client.start();
+  while (!f.client.state().reset) { f.now += f.delay; f.tick(); await until(() => f.timer); }
+  // The keychain is unlocked, and the next read is decrypting as the person presses Clear.
+  let release; gate = new Promise(resolve => { release = resolve; });
+  lock.locked = false; f.now += f.delay; f.tick();
+  const clearing = f.client.resetSaved();
+  release();
+  assert.equal((await clearing).status, "connected");
+  assert.ok((await stat(file)).isFile(), "the saved sign-in that opened is kept");
+  assert.ok(!f.requests.some(row => row.method === "DELETE"), "and never revoked");
+});
+
+test("Clear pressed while a read never finishes (a keychain prompt nobody answers): it clears after a short wait, and a sign-in can start", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "omb-cloud-clear-hung-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const file = join(directory, "cloud-account.bin"), lock = { locked: true };
+  let hang = null, release = () => {};
+  const decrypt = async value => { if (hang) await hang; return { shouldReEncrypt: false, result: Buffer.from(value).map(byte => byte ^ 0x55).toString() }; };
+  const f = await fixture(t, { store: electron43Store(file, lock, decrypt), readWaitMs: 50 });
+  await electron43Store(file).write(savedSignIn(f));
+  await f.client.start();
+  while (!f.client.state().reset) { f.now += f.delay; f.tick(); await until(() => f.timer); }
+  hang = new Promise(resolve => { release = resolve; }); lock.locked = false; f.now += f.delay; f.tick();
+  const outcome = await Promise.race([f.client.resetSaved(), new Promise(resolve => setTimeout(() => resolve("still waiting"), 5_000))]);
+  assert.notEqual(outcome, "still waiting", "Clear never waits on a read for ever");
+  assert.equal(outcome.status, "signed-out");
+  await assert.rejects(stat(file), { code: "ENOENT" });
+  assert.equal((await f.client.begin()).status, "connecting", "the sign-in it was cleared for can start");
+  // The prompt is answered at last: that late read changes nothing.
+  release(); await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(f.client.state().status, "connecting");
 });
 
 test("a decrypt answer in a shape this app does not know is never taken for an unreadable sign-in", async t => {
@@ -803,6 +805,14 @@ test("this computer tells the Admin its move is done, and asks for an ended Clou
   assert.deepEqual(JSON.parse(f.requests.findLast(r => r.route === "/api/cloud/desktop/export").body), {});
 });
 
+test("connecting before My Cloud is ready is refused in the app's language", async t => {
+  const english = await fixture(t);
+  await assert.rejects(english.client.pairHome(), { message: "My Cloud is not ready to connect yet." });
+  const { t: words } = nativeText.createNativeText({ saved: "pt-br" });
+  const translated = await fixture(t, { t: words });
+  await assert.rejects(translated.client.pairHome(), { message: "Ainda não é possível se conectar ao Cloud." });
+});
+
 test("usage meter: the session's usage reaches the state and the Cloud page's snapshot, checked; Upgrade sends a change only with this app's own preview", async t => {
   const f = await fixture(t);
   f.entitlement = { plan: "pro", tier: "pro", status: "active", expiresAt: f.now + 30 * 86400_000, version: 1 };
@@ -882,4 +892,108 @@ test("usage meter: no usage without an active plan, and none from a malformed an
   await f.client.refresh();
   assert.equal(f.client.state().status, "connected");
   assert.equal(f.client.state().usage, undefined);
+});
+
+const MY_CLOUD = "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b", TEAM_CLOUD = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", DAY = 86_400_000;
+/** The session's `clouds` as the Admin lists them: a team Cloud this person is only in, and their own primary Cloud on a trial. */
+function renewingClouds(f, renewal = { trial: true, endsAt: null, keptDays: 3 }) {
+  return [{ id: TEAM_CLOUD, name: "Acme", role: "member", teamId: "team-acme", primary: false, renewsAt: null, cancelAtPeriodEnd: false },
+    { id: MY_CLOUD, name: "My Cloud", role: "owner", teamId: null, primary: true, renewsAt: renewal.endsAt === null ? f.now + 5 * DAY : null, cancelAtPeriodEnd: renewal.endsAt !== null, renewal }];
+}
+/** An Admin with the app's Cancel and Keep: each turns the Cloud's renewal off or on, and the next session says so. */
+function renewalAdmin(f) {
+  f.feedback = { status: 201, body: { cloudContractVersion: 1, id: "answer-1" } };
+  f.renewal = (action, cloudId) => {
+    if (cloudId !== MY_CLOUD) return { status: 404, body: { error: "not_found", errorDescription: "There is no such Cloud on your account." } };
+    f.clouds = renewingClouds(f, { trial: true, endsAt: action === "cancel" ? f.now + 5 * DAY : null, keptDays: 3 });
+    return { status: 200, body: { cloudContractVersion: 1, cloud: f.clouds[1] } };
+  };
+}
+const posts = f => f.requests.filter(request => request.method === "POST" && /\/(?:feedback|cancel|keep)$/.test(request.route))
+  .map(request => [request.route.replace("/api/cloud/desktop/", ""), JSON.parse(request.body || "null"), request.token === `Bearer ${accessToken}`]);
+
+test("the plan's renewal comes from the session's own primary Cloud, for display only; the Cloud's id stays in main", async t => {
+  const f = await fixture(t);
+  f.entitlement = { plan: "pro", tier: "pro", status: "active", expiresAt: f.now + 30 * DAY, version: 2 };
+  f.clouds = renewingClouds(f);
+  await f.connect();
+  assert.deepEqual(f.client.state().renewal, { trial: true, cancelled: false, renewsAt: f.now + 5 * DAY, endsAt: null, keptDays: 3 });
+  assert.equal(JSON.stringify(f.client.state()).includes(MY_CLOUD), false);
+  assert.deepEqual(cloudPlanSnapshot(f.client.state()).renewal, f.client.state().renewal);
+  // Someone in a team Cloud they don't pay for, and an Admin that doesn't say: no renewal, so nothing to cancel.
+  f.clouds = [renewingClouds(f)[0], { ...renewingClouds(f)[1], primary: false }];
+  await f.client.refresh();
+  assert.equal(f.client.state().renewal, undefined);
+  f.clouds = undefined;
+  await f.client.refresh();
+  assert.equal(f.client.state().renewal, undefined);
+  assert.deepEqual(await f.client.cancelPlan({ answer: "price" }), { outcome: "failed", state: f.client.state() });
+  assert.deepEqual(posts(f), [], "nothing is asked without a Cloud the session names");
+});
+
+test("Cancel plan sends the survey first, then the session's own Cloud's cancel; the survey never blocks it, and Keep turns renewal back on", async t => {
+  const f = await fixture(t);
+  f.entitlement = { plan: "pro", tier: "pro", status: "active", expiresAt: f.now + 30 * DAY, version: 2 };
+  f.clouds = renewingClouds(f);
+  renewalAdmin(f);
+  await f.connect();
+  // The page names no Cloud: a cloudId it sends is never used, and each box is trimmed.
+  const cancelled = await f.client.cancelPlan({ answer: "price", expected: "  To sort my inbox.  ", improve: "", cloudId: TEAM_CLOUD });
+  assert.deepEqual(posts(f), [["feedback", { cloudId: MY_CLOUD, answer: "price", expected: "To sort my inbox." }, true], [`clouds/${MY_CLOUD}/cancel`, {}, true]]);
+  assert.equal(cancelled.outcome, "cancelled");
+  assert.deepEqual(cancelled.renewal, { trial: true, cancelled: true, renewsAt: null, endsAt: f.now + 5 * DAY, keptDays: 3 });
+  assert.equal(cancelled.surveyed, true);
+  assert.deepEqual(f.client.state().renewal, cancelled.renewal, "the session is read again");
+  // Keep my plan: the same Cloud, nothing else sent.
+  f.requests.length = 0;
+  const kept = await f.client.keepPlan();
+  assert.equal(kept.outcome, "kept");
+  assert.deepEqual(posts(f), [[`clouds/${MY_CLOUD}/keep`, {}, true]]);
+  assert.equal(f.client.state().renewal.cancelled, false);
+  // Nothing said: only the cancel. Words without a reason: kept as "other". A refused or failed survey: the cancel goes ahead.
+  for (const [survey, sent] of [[null, null], [{}, null], [{ answer: "keep" }, null], ["price", null], [{ improve: "Tell me sooner." }, { answer: "other", improve: "Tell me sooner." }]]) {
+    f.requests.length = 0;
+    assert.equal((await f.client.cancelPlan(survey)).outcome, "cancelled");
+    assert.deepEqual(posts(f), [...sent ? [["feedback", { cloudId: MY_CLOUD, ...sent }, true]] : [], [`clouds/${MY_CLOUD}/cancel`, {}, true]]);
+    await f.client.keepPlan();
+  }
+  for (const refusal of [{ status: 429, body: { error: "rate_limited", interval: 600 } }, { status: 500, body: { error: "unexpected" } }]) {
+    f.feedback = refusal; f.requests.length = 0;
+    const result = await f.client.cancelPlan({ answer: "setup" });
+    assert.deepEqual([result.outcome, result.surveyed], ["cancelled", false]);
+    assert.deepEqual(posts(f).map(([route]) => route), ["feedback", `clouds/${MY_CLOUD}/cancel`]);
+    await f.client.keepPlan();
+  }
+});
+
+test("an Admin without the app's Cancel and Keep opens the Cloud page's billing; a refusal changes nothing and reads the session again", async t => {
+  const f = await fixture(t);
+  f.entitlement = { plan: "pro", tier: "pro", status: "active", expiresAt: f.now + 30 * DAY, version: 2 };
+  f.clouds = renewingClouds(f);
+  await f.connect();
+  f.browsers.length = 0;
+  for (const status of [404, 405, 501]) {
+    f.renewal = () => ({ status, body: { error: status === 404 ? "Not found." : "unsupported" } });
+    assert.deepEqual(await f.client.cancelPlan({ answer: "later" }), { outcome: "browser" });
+    assert.deepEqual(await f.client.keepPlan(), { outcome: "browser" });
+  }
+  assert.deepEqual(f.browsers, Array(6).fill(`${f.origin}/cloud/personal/billing`));
+  // The route is there, but refuses: the Cloud isn't this account's (anymore), or there's no plan to change, or Dodo can't be reached.
+  for (const [status, error] of [[404, "not_found"], [403, "forbidden"], [409, "not_renewable"], [502, "provider_error"], [429, "rate_limited"]]) {
+    f.renewal = () => ({ status, body: { error, errorDescription: "Refused." } });
+    const reads = f.requests.filter(request => request.route === "/api/cloud/desktop/session").length;
+    const result = await f.client.cancelPlan(null);
+    assert.equal(result.outcome, "failed", `${status} ${error}`);
+    assert.equal(f.requests.filter(request => request.route === "/api/cloud/desktop/session").length, reads + ([404, 409].includes(status) ? 1 : 0));
+  }
+  assert.equal(f.browsers.length, 6, "only an Admin without the routes opens the browser");
+});
+
+test("the cancel survey as main sends it: one of the reasons, words trimmed and at most 2,000 characters each, never anything else", () => {
+  assert.deepEqual(cancelSurvey({ answer: "broken", expected: " a ", improve: " b " }), { answer: "broken", expected: "a", improve: "b" });
+  assert.deepEqual(cancelSurvey({ answer: null, expected: "only words" }), { answer: "other", expected: "only words" });
+  assert.deepEqual(cancelSurvey({ answer: "later", expected: 7, improve: ["no"] }), { answer: "later" });
+  for (const nothing of [null, undefined, "price", ["price"], {}, { answer: null, expected: "   " }, { answer: "keep" }, { answer: "price", expected: "x".repeat(2_001) },
+    { answer: "price", improve: "y".repeat(2_001) }]) assert.equal(cancelSurvey(nothing), null, JSON.stringify(nothing)?.slice(0, 60));
+  assert.equal(cancelSurvey({ answer: "price", expected: "z".repeat(2_000) }).expected.length, 2_000);
 });

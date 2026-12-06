@@ -68,7 +68,10 @@ there is no brief at all. Its row says
    routines' finished runs). They are plain code over one connected-apps
    session per tick, as the default account of each app, and only for apps the
    bot's own app switches let it read. Nothing new starts no turn and leaves no
-   run, only "checked at". Reminders, clashes and Your day need no AI. Email
+   run, only "checked at"; a Run now with nothing new completes with a line
+   naming what it checked and, for a brief watch, that its findings go to the
+   brief (when work was held back because the engine cannot fence the run, it
+   keeps the plain "Nothing new" line). Reminders, clashes and Your day need no AI. Email
    triage and meeting prep go to **one** batched run, each item in a records
    block. The cursor moves only once that run's answer is kept, and items are
    deduplicated by id. A failed or misshapen read is never "nothing new": it
@@ -97,7 +100,7 @@ there is no brief at all. Its row says
    answerer (Claude today). On any other engine the watch prepares no meeting,
    says so in the brief, and still does what needs no AI.
 5. **Helper models sort the inbox** (`server/host/inbox-triage.ts`). With a
-   decision model set up (Settings → Decision and extraction: the person's own
+   decision model set up (Settings › AI › Routing and extraction: the person's own
    Cloudflare Workers AI or Jev key, or Cloud's included one), new mail is
    sorted with no AI turn, on every engine: Clairic reads each email (sender,
    the ask, any deadline or amount, whether it waits on a reply, what kind of

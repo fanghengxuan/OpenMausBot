@@ -1,6 +1,6 @@
 // The device kind's MCP entry: tools/list follows the phone's apps and the bot's grant, a call becomes a job that a
 // scripted phone leases and answers, a send goes to the phone with no card of OpenMausBot's own (the person taps Send
-// there), and only the owner's own turns reach a phone.
+// there), and only the owner's own turns may call a phone.
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,7 +51,7 @@ function harness(options: { bot?: () => BotRecord | null } = {}) {
   const host = createPhoneHost({
     registry, jobs, dataDir: dir,
     bot: (id) => (id === TURN.botId ? (options.bot?.() ?? chief) : undefined),
-    turnOwner: () => state.owner,
+    turnOwner: () => state.owner, owner: () => OWNER,
     inRoom: () => state.inRoom,
     appendMessage: (threadId, message) => { messages.push({ threadId, message }); },
     active: () => true,
@@ -155,7 +155,7 @@ describe("phone MCP host", () => {
     await answerNext(h.jobs, IPHONE, () => ({ ok: true, result: { id: "evt-1" } }));
     expect((await pending as PhoneToolResult).isError).toBeUndefined();
     expect(h.messages).toEqual([{ threadId: TURN.threadId, message: {
-      role: "bot", kind: "activity", tool: { name: "mcp__device__PHONE_CREATE_EVENT", ok: true, summary: "Create event on Omkar's iPhone" },
+      role: "bot", kind: "activity", tool: { name: "mcp__device__PHONE_CREATE_EVENT", ok: true, summary: "Create event on Omkar's iPhone", summaryCode: "chat.notice.phone.write.PHONE_CREATE_EVENT", summaryParams: { phone: "Omkar's iPhone" } },
     } }]);
     // In a room the row names its author.
     h.state.inRoom = true;
@@ -163,7 +163,7 @@ describe("phone MCP host", () => {
     await answerNext(h.jobs, IPHONE, () => ({ ok: true, result: { deleted: true } }));
     await again;
     expect(h.messages[1]!.message).toEqual({
-      role: "bot", kind: "activity", tool: { name: "mcp__device__PHONE_DELETE_EVENT", ok: true, summary: "Delete event on Omkar's iPhone" },
+      role: "bot", kind: "activity", tool: { name: "mcp__device__PHONE_DELETE_EVENT", ok: true, summary: "Delete event on Omkar's iPhone", summaryCode: "chat.notice.phone.write.PHONE_DELETE_EVENT", summaryParams: { phone: "Omkar's iPhone" } },
       from: { botId: "chief", name: "MausBot", color: "teal" },
     });
     // A write the phone refused records no row and reaches the bot with the phone's reason.
@@ -324,24 +324,23 @@ describe("phone MCP host", () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  it("a turn that is not the owner's sees no tools", async () => {
+  it("a turn that is not the owner's sees the phone tools and may not call them", async () => {
     const h = harness();
     h.state.owner = null;
     h.registry.register(IPHONE, OWNER, registration("Omkar's iPhone", { calendar: "full", messages: "send" }));
     expect(h.host.mounts(chief, null)).toBe(false);
     expect(h.host.integration(chief, null, () => "tok", "http://127.0.0.1:1")).toBeNull();
     expect(h.host.prompt(chief, null)).toBe("");
-    expect((await h.handle({ method: "tools/list" }) as PhoneToolsList).tools).toEqual([]);
+    const listed = (await h.handle({ method: "tools/list" }) as PhoneToolsList).tools.map((tool) => tool.name);
+    expect(listed).toEqual(PHONE_TOOL_NAMES.filter((name) => ["calendar", "messages"].includes(phoneToolCapability(name))));
     const request = vi.spyOn(h.jobs, "request");
     const result = await h.handle(call("PHONE_LIST_EVENTS", RANGE)) as PhoneToolResult;
     expect(result).toMatchObject({ isError: true, structuredContent: { code: "refused" } });
     expect(text(result)).toBe(NOT_OWNER_TEXT);
     expect(request).not.toHaveBeenCalled();
-    const rows = await h.rows();
-    expect(rows).toHaveLength(PHONE_TOOL_NAMES.length + 1);
-    expect(rows.every((row) => row.decision === "auto-denied" && row.rule === "phone:not-owner" && row.source === "connector-scope")).toBe(true);
-    expect(rows.at(-1)).toMatchObject({ tool: "PHONE_LIST_EVENTS", threadId: TURN.threadId, botId: "chief" });
-    // The owner's own turn on the same phone sees them.
+    // A listing is not a call: the refused call is the only decision this turn recorded.
+    expect((await h.rows()).map((row) => [row.tool, row.decision, row.rule])).toEqual([["PHONE_LIST_EVENTS", "auto-denied", "phone:not-owner"]]);
+    // The owner's own turn on the same phone may use them.
     h.state.owner = OWNER;
     expect(h.host.mounts(chief, OWNER)).toBe(true);
     expect((await h.handle({ method: "tools/list" }) as PhoneToolsList).tools.length).toBeGreaterThan(0);

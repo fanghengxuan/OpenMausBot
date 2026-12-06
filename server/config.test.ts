@@ -1,8 +1,13 @@
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { botThreadLimitText, defaultBotThreads, maxConcurrentBotThreads, maxConcurrentChildThreads } from "./bot-thread-limits.ts";
 import type { JsonValue } from "./schema.ts";
+import { imageSlots } from "./image-generation.ts";
 
 import { cacheUntilConfigChanges,
   changedInstanceIds,
@@ -18,11 +23,11 @@ import { cacheUntilConfigChanges,
   localVmMaxInstances,
   localVmMode,
   parseConfigPatch,
+  perBotLocalVmLimitProblem,
   parseStoredConfig,
   persistableInstanceConfigs,
   roomTurnTimeoutMinutes,
   mcpCallTimeoutMinutes,
-  maxConcurrentBotThreads,
   threadEventLogMaxBytes,
   threadEventLogRetentionDays,
   showToolCallsEnabled,
@@ -52,6 +57,18 @@ const reloaded = (patch: object, cfg: AppConfig = {}) =>
   changedInstanceIds(engineLaunches(instanceConfigs(cfg), {}), engineLaunches(instanceConfigs({ ...cfg, ...patch } as AppConfig), {}));
 
 describe("configuration boundaries", () => {
+  it("keeps the optional promotions preference in stored config and patches", () => {
+    expect(parseStoredConfig({ features: { promotions: false } }).features).toEqual({ promotions: false });
+    expect(parseConfigPatch({ features: { promotions: true } }).features).toEqual({ promotions: true });
+    expect(() => parseConfigPatch({ features: { promotions: "off" } })).toThrow();
+  });
+  it("loads and takes a retired features.teamBoard without keeping it: the Team Board has no switch", () => {
+    expect(parseStoredConfig({ features: { teamBoard: true, threadTabs: true } }).features).toEqual({ threadTabs: true });
+    expect(parseStoredConfig({ features: { allPlaces: true } }).features).toEqual({ allPlaces: true });
+    expect(parseStoredConfig({ features: { placesWorkTogether: true } }).features).toEqual({ placesWorkTogether: true });
+    expect(parseConfigPatch({ features: { teamBoard: false } }).features).toEqual({});
+  });
+
   it("requires an explicit backup to opt into automatic recovery without reloading engines", () => {
     expect(parseStoredConfig({}).automaticRecovery).toBeUndefined();
     expect(parseConfigPatch({ automaticRecovery: { enabled: false } })).toEqual({ automaticRecovery: { enabled: false } });
@@ -74,6 +91,14 @@ describe("configuration boundaries", () => {
     expect(parseConfigPatch({ profile: { aboutMe: "" } })).toEqual({ profile: { aboutMe: "" } });
     expect(reloaded({ profile })).toEqual([]);
     expect(() => parseConfigPatch({ profile: { aboutMe: "x".repeat(24_001) } })).toThrow();
+  });
+  it("accepts rules for every bot next to About me, including clearing, without reloading providers", () => {
+    const everyBotRules = "Answer in British English.\nNever book anything without asking.";
+    expect(parseConfigPatch({ everyBotRules })).toEqual({ everyBotRules });
+    expect(parseStoredConfig({ everyBotRules })).toEqual({ everyBotRules });
+    expect(parseConfigPatch({ everyBotRules: "" })).toEqual({ everyBotRules: "" });
+    expect(reloaded({ everyBotRules })).toEqual([]);
+    expect(() => parseConfigPatch({ everyBotRules: "x".repeat(24_001) })).toThrow();
   });
   it("keeps the profile photo to a stored attachment picture, never an outside address or SVG", () => {
     const avatarUrl = "/api/attachments/5f0c2b1e-8a43-4c1d-9e7a-2b6f1d3c4e5a.webp";
@@ -120,15 +145,65 @@ describe("configuration boundaries", () => {
     expect(() => parseConfigPatch({ tts: { provider: "unknown" } })).toThrow("provider");
   });
 
+  it("keeps Cartesia speech settings and trims its own API key", () => {
+    const tts = { provider: "cartesia", cartesiaKey: "fixture-cartesia-key", cartesiaModel: "sonic-3.5", cartesiaLanguage: "nl", voice: "voice-dutch" };
+    expect(parseStoredConfig({ tts }).tts).toEqual(tts);
+    expect(parseConfigPatch({ tts: { ...tts, cartesiaKey: ` ${tts.cartesiaKey} ` } }).tts).toEqual(tts);
+  });
+
+  it("stores OpenAI readout without changing live-call settings or enabling readout", () => {
+    const patch = { tts: { provider: "openai", voice: "marin" }, openai: { key: "fixture-key" } };
+    expect(parseConfigPatch(patch)).toEqual(patch);
+    expect(parseStoredConfig(patch)).toEqual(patch);
+  });
+
   it("accepts only known Fish Audio speech models", () => {
-    for (const fishModel of ["s2.1-pro", "s2.1-pro-free"]) {
+    for (const fishModel of ["s2.1-pro", "s2.1-pro-free", "drama-3"]) {
       expect(parseConfigPatch({ tts: { fishModel } }).tts).toEqual({ fishModel });
     }
     expect(() => parseConfigPatch({ tts: { fishModel: "s1" } })).toThrow("fishModel");
   });
 
-  it("defaults to three parallel threads and validates a configurable maximum of sixteen", () => {
-    expect(maxConcurrentBotThreads({})).toBe(3);
+  it("accepts only supported voice playback rates", () => {
+    for (const playbackRate of [0.75, 1, 1.25, 1.5, 1.75, 2]) {
+      expect(parseConfigPatch({ tts: { playbackRate } }).tts).toEqual({ playbackRate });
+    }
+    expect(() => parseConfigPatch({ tts: { playbackRate: 1.1 } })).toThrow("playbackRate");
+  });
+
+  it("validates optional Fish Audio synthesis settings", () => {
+    const tts = { fishSynthesis: { temperature: 0, topP: 1, speed: 0.5, mp3Bitrate: 128 } };
+    expect(parseConfigPatch({ tts }).tts).toEqual(tts);
+    expect(parseStoredConfig({ tts }).tts).toEqual(tts);
+    const invalid: Record<string, number>[] = [{ temperature: -0.1 }, { topP: 1.1 }, { speed: 3 }, { mp3Bitrate: 1 }];
+    for (const fishSynthesis of invalid) {
+      expect(() => parseConfigPatch({ tts: { fishSynthesis } })).toThrow("fishSynthesis");
+    }
+  });
+
+  it("keeps how the person is heard and the language they speak, and refuses anything else", () => {
+    expect(parseConfigPatch({ tts: { hearWith: "elevenlabs", hearLanguage: " ES " } }).tts).toEqual({ hearWith: "elevenlabs", hearLanguage: "es" });
+    expect(parseConfigPatch({ tts: { hearWith: "device", hearLanguage: "" } }).tts).toEqual({ hearWith: "device", hearLanguage: "" });
+    expect(parseStoredConfig({ tts: { key: "el-own" } }).tts).toEqual({ key: "el-own" });
+    expect(() => parseConfigPatch({ tts: { hearWith: "fish" } })).toThrow("hearWith");
+    expect(() => parseConfigPatch({ tts: { hearLanguage: "english" } })).toThrow("hearLanguage");
+  });
+
+  it("defaults to what each host holds, and a saved number wins except over a plan's limit", () => {
+    const GB = 1024 ** 3;
+    const desktop = (gb: number) => ({ memoryGate: false, totalBytes: gb * GB, oneThreadPerBot: false });
+    for (const [gb, threads] of [[2, 3], [4, 3], [8, 4], [16, 8], [26, 13], [32, 16], [128, 16]] as const) expect(maxConcurrentBotThreads({}, desktop(gb))).toBe(threads);
+    expect(maxConcurrentBotThreads({}, desktop(15.8)), "a 16 GB machine reports a little less").toBe(8);
+    for (const gb of [2, 8]) expect(maxConcurrentBotThreads({}, { memoryGate: true, totalBytes: gb * GB, oneThreadPerBot: false }), "the memory gate decides").toBe(16);
+    expect(maxConcurrentBotThreads({ threads: { maxConcurrentPerBot: 2 } }, desktop(64))).toBe(2);
+    expect(maxConcurrentBotThreads({ threads: { maxConcurrentPerBot: 2 } }, { memoryGate: true, totalBytes: 8 * GB, oneThreadPerBot: false })).toBe(2);
+    const starter = { memoryGate: true, totalBytes: 2 * GB, oneThreadPerBot: true };
+    expect(maxConcurrentBotThreads({}, starter)).toBe(1);
+    expect(maxConcurrentBotThreads({ threads: { maxConcurrentPerBot: 8 } }, starter), "a plan's limit is not a preference").toBe(1);
+    expect(maxConcurrentChildThreads({}, starter), "a bot's own turn is never held behind itself").toBe(16);
+    expect(maxConcurrentChildThreads({ threads: { maxConcurrentPerBot: 2 } }, desktop(64)), "only a plan's limit lets children through").toBe(2);
+    expect(botThreadLimitText({}, starter)).toContain("Starter runs one thread at a time per bot");
+    expect(botThreadLimitText({ threads: { maxConcurrentPerBot: 5 } }, desktop(16))).toBe("this bot has reached its limit of 5 parallel threads — wait for one to finish");
     expect(parseStoredConfig({ threads: { maxConcurrentPerBot: 16 } })).toEqual({ threads: { maxConcurrentPerBot: 16 } });
     expect(maxConcurrentBotThreads(parseConfigPatch({ threads: { maxConcurrentPerBot: 1 } }))).toBe(1);
     for (const value of [0, -1, 17, 1.5, "10", null]) {
@@ -165,9 +240,20 @@ describe("configuration boundaries", () => {
       provider: "custom", key: "openai-kept", customApiKey: "router-only",
       customUrl: "http://127.0.0.1:4000/v1/", customModel: " local/image ",
     } });
-    expect(parsed.imageGen).toEqual({ provider: "custom", key: "openai-kept", customApiKey: "router-only", customUrl: "http://127.0.0.1:4000/v1", customModel: "local/image" });
+    expect(parsed.imageGen).toEqual({ primary: { provider: "custom" }, customModel: "local/image", key: "openai-kept", customApiKey: "router-only", customUrl: "http://127.0.0.1:4000/v1" });
     expect(parseStoredConfig({ imageGen: { key: "legacy" } }).imageGen).toEqual({ key: "legacy" });
     expect(() => parseConfigPatch({ imageGen: { provider: "unknown" } })).toThrow("provider");
+    expect(parseConfigPatch({ imageGen: { primary: { provider: "gemini", model: " gemini-2.5-flash-image " }, fallback: null, maxPerTurn: 3 } }).imageGen)
+      .toEqual({ primary: { provider: "gemini", model: "gemini-2.5-flash-image" }, fallback: null, maxPerTurn: 3 });
+    expect(() => parseConfigPatch({ imageGen: { primary: { provider: "cursor" } } })).toThrow("primary");
+    expect(() => parseConfigPatch({ imageGen: { maxPerTurn: 11 } })).toThrow("maxPerTurn");
+    expect(parseConfigPatch({ imageGen: { provider: "xai" } }).imageGen).toEqual({ primary: { provider: "xai" } });
+    for (const pasted of ["sk-or-v1-0123456789abcdef0123456789abcdef", "sk-proj-abcdefghijklmnop", "xai-abcdefghijklmnopqrstuvwx", "AIzaSyA-abcdefghijklmnopqrstuvwxyz012"]) {
+      expect(() => parseConfigPatch({ imageGen: { primary: { provider: "openrouter", model: pasted } } })).toThrow("API key");
+      expect(() => parseConfigPatch({ imageGen: { fallback: { provider: "openai", model: pasted } } })).toThrow("API key");
+      expect(() => parseConfigPatch({ imageGen: { provider: "custom", customModel: pasted } })).toThrow("API key");
+    }
+    expect(parseConfigPatch({ imageGen: { primary: { provider: "openrouter", model: "openai/gpt-image-2" } } }).imageGen).toEqual({ primary: { provider: "openrouter", model: "openai/gpt-image-2" } });
     expect(() => parseConfigPatch({ imageGen: { customUrl: "https://user:secret@router.example/v1" } })).toThrow("customUrl");
     const childEnv = { OMB_CUSTOM_IMAGE_KEY: "must-not-reach-bot" };
     stripWorkspaceCredentialEnv(childEnv);
@@ -197,6 +283,12 @@ describe("configuration boundaries", () => {
       features: { browser: true, computerClaimIdleRelease: true, cloudOverflow: true },
       cloudOverflow: { perSecondCostUsd: 0.0004, idleStopMs: 300_000, allowlistedThreads: ["t1"] },
     };
+    expect(parseStoredConfig(stored)).toEqual({ language: "en", features: { browser: true } });
+    expect(parseConfigPatch(stored)).toEqual({ language: "en", features: { browser: true } });
+  });
+
+  it("loads a config that still switches on chief escalations, and drops the switch", () => {
+    const stored = { language: "en", features: { browser: true, chiefEscalations: true } };
     expect(parseStoredConfig(stored)).toEqual({ language: "en", features: { browser: true } });
     expect(parseConfigPatch(stored)).toEqual({ language: "en", features: { browser: true } });
   });
@@ -474,6 +566,24 @@ describe("configuration boundaries", () => {
     expect(vpsSshAlias({ vps: { sshAlias: "-bad" } })).toBeNull();
   });
 
+  it("keeps named VPS servers apart from the default and accepts only plain names and simple aliases", () => {
+    const servers = [{ name: "Home lab", sshAlias: "home-lab" }, { name: "Office", sshAlias: "office.vps" }];
+    expect(parseConfigPatch({ vpsServers: servers })).toEqual({ vpsServers: servers });
+    expect(parseConfigPatch({ vpsServers: [{ name: "  Home lab ", sshAlias: "home-lab" }] })).toEqual({ vpsServers: [{ name: "Home lab", sshAlias: "home-lab" }] });
+    expect(() => parseConfigPatch({ vpsServers: [{ name: "Bad", sshAlias: "prod; reboot" }] })).toThrow("vpsServers");
+    expect(() => parseConfigPatch({ vpsServers: [{ name: " ", sshAlias: "home-lab" }] })).toThrow("vpsServers");
+    expect(() => parseConfigPatch({ vpsServers: [{ name: "Line\nbreak", sshAlias: "home-lab" }] })).toThrow("vpsServers");
+    expect(() => parseConfigPatch({ vpsServers: [...servers, { name: "Again", sshAlias: "home-lab" }] })).toThrow("own SSH alias");
+    expect(() => parseConfigPatch({ vpsServers: Array.from({ length: 21 }, (_, index) => ({ name: `S${index}`, sshAlias: `s${index}` })) })).toThrow("vpsServers");
+    // A hand-edited bad entry is dropped on load, never the whole file.
+    expect(parseStoredConfig({ vpsServers: [...servers, { name: "Bad", sshAlias: "-bad" }, "junk"] })).toEqual({ vpsServers: servers });
+    expect(parseStoredConfig({ vpsServers: "home-lab" })).toEqual({});
+    expect(parseStoredConfig({ vpsServers: Array.from({ length: 25 }, (_, index) => ({ name: `S${index}`, sshAlias: `s${index}` })) }).vpsServers).toHaveLength(20);
+    expect(() => parseConfigPatch({ vpsServers: [{ name: "Lab\u202e", sshAlias: "home-lab" }] })).toThrow("vpsServers");
+    expect(parseStoredConfig({ vpsServers: [...servers, { name: "Copy", sshAlias: "home-lab" }] })).toEqual({ vpsServers: servers });
+    expect(parseStoredConfig({})).toEqual({});
+  });
+
   it("validates browserEngine.attachCdpUrl as a bare CDP port or an http(s)/ws(s) URL, and forwards it only when configured", () => {
     expect(parseStoredConfig({})).toEqual({});
     expect(browserEngineAttachCdpUrl({})).toBeNull();
@@ -489,13 +599,37 @@ describe("configuration boundaries", () => {
     expect(browserEngineAttachCdpUrl({ browserEngine: { attachCdpUrl: "" } })).toBeNull();
   });
 
-  it("takes browserEngine.idleTimeoutMinutes as whole minutes up to the engine's own hour", () => {
-    for (const value of [1, 10, 60]) {
+  it("keeps a private per-profile Chrome address while migrating a legacy partition", () => {
+    const configured = { id: "Scout", name: "Scout Chrome", browser: "chrome", cdpUrl: " http://127.0.0.1:9333 " };
+    expect(parseStoredConfig({ browserProfiles: [configured] }).browserProfiles).toEqual([
+      { ...configured, id: "scout", partitionId: "Scout", cdpUrl: "http://127.0.0.1:9333" },
+    ]);
+    for (const cdpUrl of ["", "70000", "ftp://localhost:9333", "https://", "https://somehost:70000"]) {
+      expect(() => parseStoredConfig({ browserProfiles: [{ ...configured, cdpUrl }] })).toThrow("browserProfiles.0.cdpUrl");
+    }
+    expect(() => parseStoredConfig({ browserProfiles: [{ id: "scout", name: configured.name, cdpUrl: configured.cdpUrl }] })).toThrow("browserProfiles.0.cdpUrl");
+    expect(() => parseConfigPatch({ browserProfiles: [{ ...configured, id: "scout" }] })).toThrow();
+  });
+
+  it("takes browserEngine.idleTimeoutMinutes as whole minutes from 0 (never) up to the engine's own hour, and clears on null patch", () => {
+    for (const value of [0, 1, 10, 60]) {
       expect(parseStoredConfig({ browserEngine: { idleTimeoutMinutes: value } })).toEqual({ browserEngine: { idleTimeoutMinutes: value } });
       expect(parseConfigPatch({ browserEngine: { idleTimeoutMinutes: value } })).toEqual({ browserEngine: { idleTimeoutMinutes: value } });
     }
-    for (const value of [0, 61, 2.5, -1, "10"]) expect(() => parseConfigPatch({ browserEngine: { idleTimeoutMinutes: value } })).toThrow();
+    expect(parseConfigPatch({ browserEngine: { idleTimeoutMinutes: null } })).toEqual({ browserEngine: { idleTimeoutMinutes: null } });
+    expect(() => parseStoredConfig({ browserEngine: { idleTimeoutMinutes: null } })).toThrow("browserEngine.idleTimeoutMinutes");
+    for (const value of [61, 2.5, -1, "10"]) expect(() => parseConfigPatch({ browserEngine: { idleTimeoutMinutes: value } })).toThrow();
     expect(parseConfigPatch({ browserEngine: { attachCdpUrl: "9333", idleTimeoutMinutes: 5 } })).toEqual({ browserEngine: { attachCdpUrl: "9333", idleTimeoutMinutes: 5 } });
+
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ browserEngine: { engine: "chrome", idleTimeoutMinutes: 0 } }));
+    try {
+      saveConfig({ browserEngine: { idleTimeoutMinutes: null } });
+      expect(JSON.parse(readFileSync(path, "utf8")).browserEngine).toEqual({ engine: "chrome" });
+    } finally {
+      rmSync(path, { force: true });
+    }
   });
 
   it("keeps a browser profile's My Chrome choice through saving, loading and migration, and nothing else", () => {
@@ -561,6 +695,15 @@ describe("configuration boundaries", () => {
     });
     expect(localVmMode({ localVm: { mode: "per-bot" } })).toBe("per-bot");
     expect(localVmMaxInstances({ localVm: { maxInstances: 3 } })).toBe(3);
+  });
+
+  it("names the per-bot desktop limit once every allowed desktop exists", () => {
+    const cfg = { localVm: { mode: "per-bot" as const, maxInstances: 8 } };
+    expect(perBotLocalVmLimitProblem(cfg, 7)).toBeNull();
+    expect(perBotLocalVmLimitProblem(cfg, 8)).toBe("The per-bot Local VM limit is 8 — delete an unused bot VM");
+    expect(perBotLocalVmLimitProblem({}, 2)).toBe(
+      "The per-bot Local VM limit is 2 — delete an unused bot VM or raise the limit in App Settings",
+    );
   });
 
   it("accepts pool mode with the same bounded seat count", () => {
@@ -704,6 +847,108 @@ describe("a config.json saved with a byte order mark", () => {
       rmSync(path, { force: true });
     }
   });
+
+  it("keeps the browser's allow-list when the owner flips its local-sites switch", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ browserEngine: { engine: "chrome", egress: { allow: ["10.0.0.5"] } } }));
+    try {
+      saveConfig({ browserEngine: { egress: { localNetwork: true } } });
+      expect(JSON.parse(readFileSync(path, "utf8")).browserEngine).toEqual({ engine: "chrome", egress: { allow: ["10.0.0.5"], localNetwork: true } });
+      saveConfig({ browserEngine: { egress: { localNetwork: false } } });
+      expect(JSON.parse(readFileSync(path, "utf8")).browserEngine).toEqual({ engine: "chrome", egress: { allow: ["10.0.0.5"], localNetwork: false } });
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+});
+
+describe("loadConfig between changes", () => {
+  it("hands every caller its own copy, and sees a save or an edit made outside the app", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    const settle = () => { const past = new Date(Date.now() - 60_000); utimesSync(path, past, past); };
+    writeFileSync(path, JSON.stringify({ budgets: { monthlyUsd: 10, warnAtPercent: 50 } }));
+    settle();
+    try {
+      const first = loadConfig();
+      first.budgets!.monthlyUsd = 999;
+      expect(loadConfig().budgets).toEqual({ monthlyUsd: 10, warnAtPercent: 50 });
+      saveConfig({ budgets: { monthlyUsd: 20, warnAtPercent: 50 } });
+      settle();
+      expect(loadConfig().budgets).toEqual({ monthlyUsd: 20, warnAtPercent: 50 });
+      writeFileSync(path, JSON.stringify({ budgets: { monthlyUsd: 30, warnAtPercent: 50 } }));
+      settle();
+      expect(loadConfig().budgets).toEqual({ monthlyUsd: 30, warnAtPercent: 50 });
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+});
+
+describe("saving the image providers", () => {
+  it("keeps the model typed for Custom when the base moves to another provider and comes back", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({}));
+    try {
+      saveConfig(parseConfigPatch({ imageGen: { primary: { provider: "custom", model: "local/image" } } }));
+      saveConfig(parseConfigPatch({ imageGen: { primary: { provider: "openai" } } }));
+      saveConfig(parseConfigPatch({ imageGen: { primary: { provider: "custom" } } }));
+      expect(imageSlots(JSON.parse(readFileSync(path, "utf8"))).primary).toEqual({ provider: "custom", model: "local/image" });
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+
+  it("drops a model that was a key once that key is replaced, and refuses a model equal to a saved key", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ imageGen: { customApiKey: "gateway-old", customUrl: "http://127.0.0.1:4000/v1", customModel: "gateway-old",
+      primary: { provider: "custom", model: "gateway-old" }, fallback: { provider: "openai", model: "gateway-old" } } }));
+    try {
+      saveConfig(parseConfigPatch({ imageGen: { customApiKey: "gateway-new" } }));
+      const saved = readFileSync(path, "utf8");
+      expect(saved).not.toContain("gateway-old");
+      expect(imageSlots(JSON.parse(saved)).primary.model).not.toBe("gateway-old");
+      expect(() => saveConfig(parseConfigPatch({ imageGen: { primary: { provider: "custom", model: "gateway-new" } } }))).toThrow("API key");
+      expect(() => saveConfig(parseConfigPatch({ imageGen: { fallback: { provider: "openrouter", model: "gateway-new" } } }))).toThrow("API key");
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+
+  it("keeps the base and the keys when the backup is cleared", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ imageGen: { key: "openai-fixture", primary: { provider: "openai" } } }));
+    try {
+      saveConfig(parseConfigPatch({ imageGen: { fallback: { provider: "xai" } } }));
+      expect(JSON.parse(readFileSync(path, "utf8")).imageGen).toEqual({ key: "openai-fixture", primary: { provider: "openai" }, fallback: { provider: "xai" } });
+      saveConfig(parseConfigPatch({ imageGen: { fallback: null } }));
+      saveConfig(parseConfigPatch({ imageGen: { fallback: null } }));
+      expect(JSON.parse(readFileSync(path, "utf8")).imageGen).toEqual({ key: "openai-fixture", primary: { provider: "openai" } });
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
+});
+
+describe("Automatic in Settings", () => {
+  it("clears a chosen image base and a chosen video provider and model, keeping the rest", () => {
+    const path = join(DATA_DIR, "config.json");
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(path, JSON.stringify({ imageGen: { key: "openai-fixture", provider: "openai", primary: { provider: "gemini", model: "gemini-2.5-flash-image" }, maxPerTurn: 3 },
+      videoGen: { provider: "openrouter", model: "google/veo-3.1-lite", dailyUsd: 7 } }));
+    try {
+      saveConfig(parseConfigPatch({ imageGen: { primary: null, provider: null }, videoGen: { provider: null, model: null } }));
+      const disk = JSON.parse(readFileSync(path, "utf8"));
+      expect(disk.imageGen).toEqual({ key: "openai-fixture", maxPerTurn: 3 });
+      expect(disk.videoGen).toEqual({ dailyUsd: 7 });
+    } finally {
+      rmSync(path, { force: true });
+    }
+  });
 });
 
 describe("saving the newer sections", () => {
@@ -749,15 +994,15 @@ describe("saving the newer sections", () => {
     }
   });
 
-  it("seeds the concurrency default when the first threads save is an event-log knob", () => {
+  it("seeds what this machine holds when the first threads save is an event-log knob, so an older version can still read the file", () => {
     const path = join(DATA_DIR, "config.json");
     mkdirSync(DATA_DIR, { recursive: true });
     writeFileSync(path, JSON.stringify({}));
     try {
       saveConfig({ threads: { eventLogRetentionDays: 30 } });
       const disk = JSON.parse(readFileSync(path, "utf8"));
-      expect(disk.threads).toEqual({ maxConcurrentPerBot: 3, eventLogRetentionDays: 30 });
-      expect(parseStoredConfig(disk).threads).toEqual({ maxConcurrentPerBot: 3, eventLogRetentionDays: 30 });
+      expect(disk.threads).toEqual({ maxConcurrentPerBot: defaultBotThreads(), eventLogRetentionDays: 30 });
+      expect(parseStoredConfig(disk).threads).toEqual({ maxConcurrentPerBot: defaultBotThreads(), eventLogRetentionDays: 30 });
     } finally {
       rmSync(path, { force: true });
     }
@@ -778,6 +1023,21 @@ describe("default fleet", () => {
     expect(map.groqOwn.environment).toEqual({ GROQ_API_KEY: "groq-own" });
     expect(cfg.instances).not.toHaveProperty("groq");
     expect(instanceConfigs({ instances: { standalone: { driver: "fake" } } })).not.toHaveProperty("groq");
+  });
+
+  it("adds ModelGo to product fleets and sends its workspace key only to ModelGo's own host", () => {
+    const cfg: AppConfig = { modelgo: { key: "modelgo-workspace" }, instances: {
+      codex: { driver: "codex" },
+      modelgoCustomHost: { driver: "modelgo", config: { url: "https://another.example.test/v1" } },
+      modelgoSameHost: { driver: "modelgo", config: { url: "https://api.modelgo.ai/v1/" } },
+      modelgoOwn: { driver: "modelgo", environment: { MODELGO_API_KEY: "modelgo-own" } },
+    } };
+    const map = instanceConfigs(cfg);
+    expect(map.modelgo.environment).toEqual({ MODELGO_API_KEY: "modelgo-workspace" });
+    expect(map.codex.environment).toEqual({});
+    expect(map.modelgoCustomHost.environment).toEqual({});
+    expect(map.modelgoSameHost.environment).toEqual({ MODELGO_API_KEY: "modelgo-workspace" });
+    expect(map.modelgoOwn.environment).toEqual({ MODELGO_API_KEY: "modelgo-own" });
   });
 
   it("preserves an existing compatible account named Groq when adding the built-in provider", () => {
@@ -854,6 +1114,31 @@ describe("default fleet", () => {
     expect(cfg.instances).not.toHaveProperty("chatgpt");
     expect(instanceConfigs({ instances: { standalone: { driver: "fake" } } })).not.toHaveProperty("chatgpt");
   });
+
+  it("restores ChatGPT plan defaults on an existing built-in without changing its saved config", () => {
+    const saved = { driver: "codex" as const, displayName: "Work plan", config: { model: "gpt-fixture" }, environment: { CUSTOM: "yes" } };
+    const cfg: AppConfig = { instances: {
+      codex: { driver: "codex", config: { cli: "/fixture/codex" }, environment: { CODEX_HOME: "/other-account", OPENAI_API_KEY: "not-for-plan" } },
+      chatgpt: saved,
+    } };
+    expect(instanceConfigs(cfg).chatgpt).toEqual({
+      driver: "codex", displayName: "Work plan", environment: { CUSTOM: "yes" },
+      config: { authMode: "chatgpt-plan", model: "gpt-fixture", cli: "/fixture/codex" },
+    });
+    expect(cfg.instances?.chatgpt).toBe(saved);
+    expect(saved.config).not.toHaveProperty("authMode");
+    expect(instanceConfigs({ instances: { chatgpt: { driver: "codex" } } }).chatgpt).toMatchObject({
+      displayName: "ChatGPT plan", config: { authMode: "chatgpt-plan" },
+    });
+    expect(instanceConfigs({ instances: { chatgpt: { driver: "codex", config: { managed: { url: "https://billing.example.com" } } } } }).chatgpt?.config).toEqual({
+      managed: { url: "https://billing.example.com" },
+    });
+    expect(instanceConfigs({ instances: { chatgpt: { driver: "codex", config: { endpoint: { url: "https://api.example.com" } } } } }).chatgpt?.config).toEqual({
+      endpoint: { url: "https://api.example.com" },
+    });
+    expect(instanceConfigs({ instances: { chatgpt: { driver: "fake" } } }).chatgpt).toEqual({ driver: "fake", environment: {} });
+  });
+
   it("adds Mistral to product fleets and scopes its saved credential to Mistral", () => {
     const map = instanceConfigs({ mistral: { key: "mistral-fixture" }, instances: { codex: { driver: "codex" } } });
     expect(map.mistral).toEqual({ driver: "mistral", environment: { MISTRAL_API_KEY: "mistral-fixture" } });
@@ -871,9 +1156,9 @@ describe("default fleet", () => {
     expect(map.hermes).toEqual({ driver: "hermesAgent", environment: {} });
   });
 
-  it("ships Cursor as a default-fleet subscription engine", () => {
+  it("ships Grok Build as a default-fleet subscription engine", () => {
     const map = instanceConfigs({});
-    expect(map.cursor).toEqual({ driver: "cursorAgent", environment: {} });
+    expect(map.grokBuild).toEqual({ driver: "grokBuild", environment: {} });
   });
 
   it("carries the saved OpenAI-compatible URL into the live default instance", () => {
@@ -1049,7 +1334,7 @@ describe("default fleet", () => {
     expect(map.claude.driver).toBe("claudeAgent");
     expect(map.qwen?.driver).toBe("qwenAgent");
     expect(map.hermes?.driver).toBe("hermesAgent");
-    expect(map.cursor?.driver).toBe("cursorAgent");
+    expect(map.grokBuild?.driver).toBe("grokBuild");
     expect(map.openaiCompat?.driver).toBe("openai-compat");
   });
 
@@ -1128,6 +1413,21 @@ describe("Instance CLI override", () => {
     expect(cfg.instances!.ownKey.environment!.MY_FLAG).toBe("1");
   });
 
+  it("an added server at its own address keeps its own model list, not the workspace model", () => {
+    const cfg: AppConfig = {
+      openaiCompat: { url: "https://first.example.test/v1", model: "fugu", provider: "first-provider" },
+      instances: {
+        "openai-compat-added": { driver: "openai-compat", config: { url: "http://127.0.0.1:1234/v1", key: "fixture-added", catalog: "lmstudio" } },
+        sameHost: { driver: "openai-compat", config: { url: "https://first.example.test/v1/", key: "fixture-same" } },
+        inherited: { driver: "openai-compat" },
+      },
+    };
+    const instances = instanceConfigs(cfg);
+    expect(instances["openai-compat-added"].config).toEqual({ url: "http://127.0.0.1:1234/v1", key: "fixture-added", catalog: "lmstudio" });
+    expect(instances.sameHost.config).toEqual({ url: "https://first.example.test/v1/", key: "fixture-same", model: "fugu", provider: "first-provider" });
+    expect(instances.inherited.config).toEqual({ url: "https://first.example.test/v1", model: "fugu", provider: "first-provider" });
+  });
+
   it("saving another engine's CLI does not freeze inherited API endpoint or model settings", () => {
     const cfg: AppConfig = {
       openaiCompat: { url: "https://first.example.test/v1", model: "first-model", provider: "first-provider" },
@@ -1148,6 +1448,44 @@ describe("Instance CLI override", () => {
     (persisted.custom.config as Record<string, unknown>).url = "https://changed.example.test/v1";
     expect(cfg.instances!.custom.config).toMatchObject({ url: "https://custom.example.test/v1" });
   });
+
+  it("validates openaiCompat.customHeaders in config and propagates them only to non-overridden non-built-in compat instances", () => {
+    const parsed = parseStoredConfig({
+      openaiCompat: {
+        url: "https://gw.example/v1",
+        customHeaders: { enabled: true, headers: [{ name: "X-Maus-Thread-ID", value: "{threadId}" }] },
+      },
+    });
+    expect(parsed.openaiCompat?.customHeaders).toEqual({
+      enabled: true,
+      headers: [{ name: "X-Maus-Thread-ID", value: "{threadId}", required: true, secret: false }],
+    });
+    expect(() => parseConfigPatch({
+      openaiCompat: { customHeaders: { enabled: true, headers: [{ name: "Authorization", value: "Bearer evil" }] } },
+    })).toThrow();
+    expect(() => parseConfigPatch({
+      openaiCompat: { customHeaders: { enabled: true, headers: [{ name: "X-Bad", value: "a\r\nb" }] } },
+    })).toThrow();
+
+    const cfg: AppConfig = {
+      openaiCompat: parsed.openaiCompat,
+      instances: {
+        openaiCompat: { driver: "openai-compat", config: {} },
+        inherited: { driver: "openai-compat" },
+        openai: { driver: "openai-compat", config: { url: "https://api.openai.com/v1", apiKeyEnv: "OMB_OPENAI_API_KEY" } },
+        openrouter: { driver: "openai-compat", config: { url: "https://openrouter.ai/api/v1", apiKeyEnv: "OMB_OPENROUTER_API_KEY" } },
+        "openai-compat-added": { driver: "openai-compat", config: { url: "https://generativelanguage.googleapis.com/v1beta/openai", key: "gemini-key" } },
+        override: { driver: "openai-compat", config: { url: "https://other.example/v1", customHeaders: { enabled: false, headers: [] } } },
+      },
+    };
+    const resolved = instanceConfigs(cfg);
+    expect(resolved.openaiCompat!.config).toMatchObject({ customHeaders: parsed.openaiCompat!.customHeaders });
+    expect(resolved.inherited!.config).toMatchObject({ customHeaders: parsed.openaiCompat!.customHeaders });
+    expect(resolved.openai!.config).not.toHaveProperty("customHeaders");
+    expect(resolved.openrouter!.config).not.toHaveProperty("customHeaders");
+    expect(resolved["openai-compat-added"]!.config).not.toHaveProperty("customHeaders");
+    expect(resolved.override!.config).toMatchObject({ customHeaders: { enabled: false, headers: [] } });
+  });
 });
 
 describe("OpenCode Go configuration", () => {
@@ -1156,13 +1494,13 @@ describe("OpenCode Go configuration", () => {
       opencodeGo: { apiKey: "secret-value" },
       instances: {
         opencode: { driver: "opencodeGo" },
-        grok: { driver: "grokAgent" },
+        grokBuild: { driver: "grokBuild" },
       },
     };
 
     const instances = instanceConfigs(cfg);
     expect(instances.opencode.environment).toEqual({ OPENCODE_API_KEY: "secret-value" });
-    expect(instances.grok.environment).toEqual({});
+    expect(instances.grokBuild.environment).toEqual({});
   });
 
   it("hands the saved provider keys to OpenCode instances only, under their own names", () => {
@@ -1170,7 +1508,7 @@ describe("OpenCode Go configuration", () => {
       opencodeGo: { apiKey: "ocg", providerKeys: { VENICE_API_KEY: "venice-secret", ANTHROPIC_API_KEY: "own-anthropic" } },
       instances: {
         opencode: { driver: "opencodeGo", environment: { VENICE_API_KEY: "instance-venice" } },
-        grok: { driver: "grokAgent" },
+        grokBuild: { driver: "grokBuild" },
         codex: { driver: "codex" },
         compat: { driver: "openai-compat" },
       },
@@ -1179,7 +1517,7 @@ describe("OpenCode Go configuration", () => {
     expect(instances.opencode.environment).toEqual({
       OPENCODE_API_KEY: "ocg", VENICE_API_KEY: "venice-secret", ANTHROPIC_API_KEY: "own-anthropic",
     });
-    for (const id of ["grok", "codex", "compat"]) {
+    for (const id of ["grokBuild", "codex", "compat"]) {
       expect(JSON.stringify(instances[id].environment ?? {})).not.toMatch(/venice-secret|own-anthropic/);
     }
     expect(persistableInstanceConfigs(cfg).opencode.environment).toEqual({ VENICE_API_KEY: "instance-venice" });
@@ -1211,11 +1549,11 @@ describe("saving OpenCode provider keys", () => {
     const keys = { CLINE_API_KEY: "cline-provider-fixture" };
     expect(mergeOpenCodeProviderKeys({}, keys)).toEqual({ ok: true, keys });
     const instances = instanceConfigs({ opencodeGo: { providerKeys: keys }, instances: {
-      opencode: { driver: "opencodeGo" }, cline: { driver: "clineAgent" }, grok: { driver: "grokAgent" },
+      opencode: { driver: "opencodeGo" }, cline: { driver: "clineAgent" }, grokBuild: { driver: "grokBuild" },
     } });
     expect(instances.opencode.environment).toMatchObject(keys);
     expect(instances.cline.environment).toEqual({});
-    expect(instances.grok.environment).toEqual({});
+    expect(instances.grokBuild.environment).toEqual({});
   });
 
   it("saves, replaces and removes one name at a time, keeping the rest", () => {
@@ -1518,6 +1856,15 @@ describe("credential env preference", () => {
     expect(loadConfig()).toMatchObject({ customDomain: "", language: "en", profile: { name: "Workspace owner" } });
   });
 
+  it("saves, trims and clears the computer name a paired phone shows", () => {
+    expect(parseConfigPatch({ computerName: "  AdamPC  " })).toEqual({ computerName: "AdamPC" });
+    expect(() => parseConfigPatch({ computerName: "x".repeat(64) })).toThrow();
+    saveConfig({ profile: { name: "Workspace owner" }, computerName: "AdamPC" });
+    expect(loadConfig()).toMatchObject({ computerName: "AdamPC", profile: { name: "Workspace owner" } });
+    saveConfig({ computerName: "" });
+    expect(loadConfig()).toMatchObject({ computerName: "", profile: { name: "Workspace owner" } });
+  });
+
   it("merges onboarding progress like any other section", () => {
     saveConfig({ onboarding: { completedAt: "2026-09-09T10:00:00.000Z", version: 1 } });
     saveConfig({ onboarding: { hintsSeen: ["computer"] } });
@@ -1696,6 +2043,15 @@ describe("credential env preference", () => {
     });
   });
 
+  it("preserves per-profile CDP targets through settings edits", () => {
+    const profile = { id: "scout", name: "Scout", browser: "chrome", cdpUrl: "9333" };
+    writeFileSync(join(DATA_DIR, "config.json"), JSON.stringify({ browserProfiles: [profile] }));
+    saveConfig({ browserProfiles: [{ id: "scout", name: "Scout Chrome", browser: "chrome" }] });
+    expect(loadConfig().browserProfiles).toEqual([{ ...profile, name: "Scout Chrome" }]);
+    saveConfig({ browserProfiles: [{ id: "scout", name: "Scout Built-in" }] });
+    expect(loadConfig().browserProfiles).toEqual([{ id: "scout", name: "Scout Built-in" }]);
+  });
+
   it("loads legacy browser profiles without resetting config and canonicalizes them on the next write", () => {
     const path = join(DATA_DIR, "config.json");
     writeFileSync(path, JSON.stringify({
@@ -1867,6 +2223,12 @@ describe("workspace credential env strip", () => {
     }
   });
 
+  it("strips a workspace credential whatever its spelling", () => {
+    const env = { omb_composio_broker_token: "broker", Openai_Compat_Api_Key: "workspace", KEEP: "yes" };
+    stripWorkspaceCredentialEnv(env);
+    expect(env).toEqual({ KEEP: "yes" });
+  });
+
   it("covers in-process secrets and private app-state paths", () => {
     expect(WORKSPACE_CREDENTIAL_ENV).toContain("BOX_TOKEN");
     expect(WORKSPACE_CREDENTIAL_ENV).toContain("OMB_TTS_KEY");
@@ -1964,7 +2326,7 @@ describe("changedInstanceIds", () => {
   it("replaces only the engines whose launch config a save changed", () => {
     const saved: AppConfig = { mistral: { key: "m1" }, openaiCompat: { key: "c1", url: "https://compat.example/v1" } };
     expect(reloaded({ mistral: { key: "m1" }, openaiCompat: { key: "c1", url: "https://compat.example/v1" } }, saved)).toEqual([]);
-    expect(reloaded({ mistral: { key: "m2" } }, saved)).toEqual(["mistral"]);
+    expect(reloaded({ mistral: { key: "m2" } }, saved)).toEqual(["mistral", "mistralVibe"]);
     expect(reloaded({ openaiCompat: { key: "c2", url: "https://compat.example/v1" } }, saved)).toEqual(["openaiCompat"]);
     expect(reloaded({ openaiCompat: { key: "c1", url: "https://other.example/v1" } }, saved)).toEqual(["openaiCompat"]);
     expect(reloaded({ anthropic: { key: "a" } }, saved), "Claude (API key) runs on the key too").toEqual(["claude", "claudeApi"]);
@@ -2013,6 +2375,12 @@ describe("live settings", () => {
     expect(() => parseConfigPatch({ live: { idleMinutes: 61 } })).toThrow();
     expect(() => parseConfigPatch({ live: { idleMinutes: 2.5 } })).toThrow();
     expect(parseConfigPatch({ live: { idleMinutes: 60, readTypedReplies: false } })).toMatchObject({ live: { idleMinutes: 60, readTypedReplies: false } });
+  });
+  it("accepts the OpenAI standby idle timeout only from 5 to 60 whole seconds", () => {
+    expect(() => parseConfigPatch({ live: { standbyIdleSeconds: 4 } })).toThrow();
+    expect(() => parseConfigPatch({ live: { standbyIdleSeconds: 61 } })).toThrow();
+    expect(() => parseConfigPatch({ live: { standbyIdleSeconds: 15.5 } })).toThrow();
+    expect(parseConfigPatch({ live: { standby: true, standbyIdleSeconds: 60 } })).toMatchObject({ live: { standby: true, standbyIdleSeconds: 60 } });
   });
   it("does not reload providers for live changes", () => {
     expect(reloaded({ live: { idleMinutes: 3 } })).toEqual([]);
@@ -2202,6 +2570,8 @@ describe("a value derived from config.json", () => {
     const derive = vi.fn(members);
     const read = cacheUntilConfigChanges(derive);
     read();
+    // Linux stamps ctime from a clock that ticks every 1 to 10 ms, so a chmod in the write's own tick keeps its ctime.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     // chmod and chown leave the size, the time and the file the same.
     chmodSync(path, 0o600);
     read();
@@ -2248,5 +2618,68 @@ describe("X research's included relay token", () => {
   it("keeps the plan's research token and the person's own treg key as workspace credentials that never reach an engine", () => {
     expect(WORKSPACE_CREDENTIAL_ENV).toContain("OMB_CLOUD_X_TOKEN");
     expect(WORKSPACE_CREDENTIAL_ENV).toContain("OMB_TREG_KEY");
+  });
+});
+
+describe("DATA_DIR outside the suite's throwaway home", () => {
+  function childDataDir(env: NodeJS.ProcessEnv): string {
+    const script = "const m = await import(process.env.OMB_CONFIG_URL); process.stdout.write(m.DATA_DIR);";
+    const { OMB_DATA_DIR: _dataDir, VITEST: _vitest, NODE_ENV: _nodeEnv, ...inherited } = process.env;
+    return execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", script], {
+      env: { ...inherited, OMB_CONFIG_URL: pathToFileURL(join(import.meta.dirname, "config.ts")).href, ...env }, encoding: "utf8",
+    });
+  }
+
+  it("never resolves to the person's real data folder when a test runs without the setup file", () => {
+    const realHome = userInfo().homedir;
+    const dataDir = childDataDir({ HOME: realHome, USERPROFILE: realHome, VITEST: "true" });
+    try {
+      expect(dataDir).not.toBe(join(realHome, ".openmausbot"));
+      expect(dataDir.startsWith(tmpdir())).toBe(true);
+    } finally {
+      // Only ever a throwaway folder: a broken guard would hand back the real home here.
+      const throwaway = dirname(dataDir);
+      if (throwaway.startsWith(join(realpathSync(tmpdir()), "omb-test-home-")) || throwaway.startsWith(join(tmpdir(), "omb-test-home-"))) {
+        rmSync(throwaway, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("treats an empty OMB_DATA_DIR as unset", () => {
+    const home = mkdtempSync(join(tmpdir(), "omb-config-home-"));
+    try {
+      expect(childDataDir({ HOME: home, USERPROFILE: home, OMB_DATA_DIR: "" })).toBe(join(home, ".openmausbot"));
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the home folder outside tests", () => {
+    const home = mkdtempSync(join(tmpdir(), "omb-config-home-"));
+    try {
+      expect(childDataDir({ HOME: home, USERPROFILE: home })).toBe(join(home, ".openmausbot"));
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a key the desktop app hands the server as an environment variable", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ["OMB_OPENAI_API_KEY", "openai", "OMB_OPENAI_API_KEY"],
+    ["OMB_ANTHROPIC_API_KEY", "claudeApi", "ANTHROPIC_API_KEY"],
+    ["OMB_OPENROUTER_API_KEY", "openrouter", "OMB_OPENROUTER_API_KEY"],
+    ["MISTRAL_API_KEY", "mistral", "MISTRAL_API_KEY"],
+    ["CEREBRAS_API_KEY", "cerebras", "CEREBRAS_API_KEY"],
+    ["OMB_GROQ_API_KEY", "groq", "GROQ_API_KEY"],
+    ["OMB_GREENFERENCE_API_KEY", "greenference", "GREENFERENCE_API_KEY"],
+    ["OMB_META_API_KEY", "meta", "META_API_KEY"],
+    ["OMB_DEEPSEEK_API_KEY", "deepseek", "DEEPSEEK_API_KEY"],
+    ["OPENAI_COMPAT_API_KEY", "openaiCompat", "OPENAI_COMPAT_API_KEY"],
+  ])("reaches its engine: %s", (variable, instanceId, engineEnv) => {
+    vi.stubEnv(variable, `fixture-${variable}`);
+    expect(instanceConfigs(loadConfig())[instanceId]?.environment?.[engineEnv]).toBe(`fixture-${variable}`);
   });
 });

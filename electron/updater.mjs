@@ -5,14 +5,17 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import {
+  foreignPackageMessage,
   HAND_OFF_PACKAGE_TYPES,
   linuxPackageType,
   packageInstallCommand,
+  packageManagerFor,
   stagedInstallFile,
 } from "./package-install-command.mjs";
 import { canInstallElevated, installPackageElevated } from "./elevated-install.mjs";
 import { releaseSingleInstanceLock } from "./single-instance.mjs";
 import { openBlankTerminal } from "./terminal-launch.mjs";
+import { UPDATE_TEXT } from "./update-errors.mjs";
 import { createUpdaterCoordinator } from "./updater-coordinator.mjs";
 import { createQuietInstall, installFailed, launchAfter, LOOK_EVERY_MS, updateSeen } from "./update-when-quiet.mjs";
 
@@ -27,6 +30,17 @@ let updaterCoordinator = null;
 let pageAllowed = () => false;
 let quiet = null;
 let launch = null;
+let prefs = null;
+let quitInstalls = false;
+const stateListeners = new Set();
+/** The person's switch in Settings → Updates. Off: nothing is checked, downloaded or installed until they ask. */
+const automatic = () => prefs?.autoUpdates() !== false;
+const whenAutomatic = (work) => () => { if (automatic()) void work(); };
+
+// Squirrel.Mac stages a download only while this is on, so macOS keeps it; there, off means nothing downloads by itself.
+function applyQuitInstall() {
+  if (autoUpdater) autoUpdater.autoInstallOnAppQuit = quitInstalls && (process.platform === "darwin" || automatic());
+}
 /** Where these updaters install without asking anything: Squirrel.Mac, and the per-user NSIS installer run silently. */
 const QUIET_PLATFORMS = new Set(["darwin", "win32"]);
 
@@ -62,7 +76,8 @@ export function reopenedOutOfSight() {
 function view() {
   return {
     ...state,
-    ...(quiet && state.status === "downloaded" ? { installsByItself: quiet.promises(state.version) } : {}),
+    automatic: automatic(),
+    ...(quiet && automatic() && state.status === "downloaded" ? { installsByItself: quiet.promises(state.version) } : {}),
     ...(launch?.updated ? { updated: launch.updated } : {}),
   };
 }
@@ -90,6 +105,10 @@ const HAND_OFF_TYPES = new Set(HAND_OFF_PACKAGE_TYPES);
 // The command is never executed for the person, so nothing here becomes a process argument.
 export function handOffDownloadedPackage(packageType) {
   return async (files) => {
+    // Handing over a command this computer cannot run is worse than saying so: the person sees a terminal and a failure
+    // with no cause. A .deb tree unpacked on Arch gets the AppImage instead (it replaces itself on Restart).
+    const foreign = foreignPackageMessage(packageType);
+    if (foreign) throw new Error(foreign);
     const target = stagedInstallFile(files);
     const command = packageInstallCommand(packageType, target);
     clipboard.writeText(command);
@@ -109,8 +128,12 @@ function relaunchAfterInstall() {
 }
 
 function setState(patch) {
-  state = { ...state, ...patch };
+  const { messageCode: _stale, messageKey: _key, messageParams: _params, ...kept } = state;
+  state = { ...(Object.hasOwn(patch, "message") ? kept : state), ...patch };
   if (quiet && patch.status === "error") installFailed(quietRecord());
+  for (const listener of stateListeners) {
+    try { listener(view()); } catch {}
+  }
   try {
     const contents = win?.webContents;
     if (contents && pageAllowed({ sender: contents, senderFrame: contents.mainFrame })) contents.send("update:state", view());
@@ -122,7 +145,36 @@ export function sendUpdaterState() {
   setState({});
 }
 
-export function registerUpdaterIpc({ pageAllowed: allowed }) {
+/** How long a server's page's answer stands before it may ask again: one click never opens a second dialog. */
+export const SERVER_PAGE_ASK_COOLDOWN_MS = 10_000;
+let serverPageAsk = null;
+
+async function askForServerPage(confirmRestart, server) {
+  if (!updaterCoordinator) return "unavailable";
+  if (state.status !== "downloaded") await updaterCoordinator.check(true);
+  if (state.status === "downloaded") {
+    if (!(await confirmRestart(state.version ?? "", server))) return "later";
+    updaterCoordinator.install();
+    return "installing";
+  }
+  if (state.status === "downloading" || state.status === "preparing" || state.status === "available") return "downloading";
+  return state.status === "error" ? "failed" : "current";
+}
+
+/** What a server's page learns when it asks for this app's own update; never the updater's state. Asks at once share
+ * one answer, and that answer stands for SERVER_PAGE_ASK_COOLDOWN_MS. `server`: the asking page's address, for the dialog. */
+export function updateForServerPage(confirmRestart, server = "", now = Date.now) {
+  if (serverPageAsk && (!serverPageAsk.done || now() - serverPageAsk.done < SERVER_PAGE_ASK_COOLDOWN_MS)) return serverPageAsk.answer;
+  const ask = { done: 0, answer: null };
+  ask.answer = askForServerPage(confirmRestart, server).finally(() => { ask.done = now(); });
+  serverPageAsk = ask;
+  return ask.answer;
+}
+
+/** `serverPage`: the address of the page this app's window shows when it may ask for this app's update
+ * (`update:for-server-page`), a server from the Server menu newer than the app; null for any other sender. Nothing restarts
+ * until `confirmRestart`, this app's own dialog naming that address, says so. */
+export function registerUpdaterIpc({ pageAllowed: allowed, serverPage = () => null, confirmRestart = async () => false }) {
   pageAllowed = allowed;
   const guarded = (channel, handler) => (event) => {
     if (!pageAllowed(event)) throw new Error(`${channel} is only available in this app's window`);
@@ -131,6 +183,15 @@ export function registerUpdaterIpc({ pageAllowed: allowed }) {
   ipcMain.handle("update:get-state", guarded("update:get-state", view));
   ipcMain.handle("update:check", guarded("update:check", () => updaterCoordinator?.check(true)));
   ipcMain.handle("update:install", guarded("update:install", () => updaterCoordinator?.install()));
+  ipcMain.handle("update:set-automatic", (event, on) => guarded("update:set-automatic", () => {
+    setAutomatic(on === true);
+    return view();
+  })(event));
+  ipcMain.handle("update:for-server-page", (event) => {
+    const server = serverPage(event);
+    if (!server) throw new Error("update:for-server-page is only available to the page this app's window shows");
+    return updateForServerPage(confirmRestart, server);
+  });
   ipcMain.handle("update:seen", guarded("update:seen", () => {
     if (!launch?.updated) return;
     updateSeen(quietRecord());
@@ -139,13 +200,37 @@ export function registerUpdaterIpc({ pageAllowed: allowed }) {
   }));
 }
 
+/** This app's own update for Update all on Settings → Devices: its state as the window sees it, a check, the install
+ * (a restart, or the hand-off to a terminal) and each new state. A build without the updater has no state. */
+export function appUpdater() {
+  return {
+    state: () => (updaterCoordinator ? view() : null),
+    check: () => updaterCoordinator?.check(true) ?? Promise.resolve(),
+    install: () => updaterCoordinator?.install(),
+    onState: (listener) => {
+      stateListeners.add(listener);
+      return () => stateListeners.delete(listener);
+    },
+  };
+}
+
+/** How an update reaches this computer with nobody at it: installed at a quiet moment ("by-itself"), on the person's
+ * Restart ("restart"), through their package manager ("package"), or not at all from this app ("none"). */
+export function unattendedUpdates() {
+  if (!updaterCoordinator) return "none";
+  if (quiet && automatic()) return "by-itself";
+  return state.installMode === "handoff" ? "package" : "restart";
+}
+
 // macOS keeps the process (and updater) alive after its window closes, so each new window is retargeted here.
 export function attachUpdaterWindow(mainWindow) {
   win = mainWindow;
 }
 
-/** `signals` (quietSignals): what tells a quiet moment; without them a downloaded update installs only on Restart or quit. */
-export function startUpdater(signals = null) {
+/** `signals` (quietSignals): what tells a quiet moment; without them a downloaded update installs only on Restart or quit.
+ * `given`: desktop-prefs.mjs's record, which keeps the automatic-updates switch. */
+export function startUpdater(signals = null, given = null) {
+  prefs = given;
   if (!app.isPackaged) {
     updaterCoordinator = null;
     setState({ status: "idle" });
@@ -155,7 +240,7 @@ export function startUpdater(signals = null) {
     ({ autoUpdater } = require("./vendor/electron-updater.cjs"));
   } catch {
     updaterCoordinator = null;
-    setState({ status: "error", message: "updater unavailable" });
+    setState({ status: "error", message: UPDATE_TEXT.unavailable, messageCode: "unavailable" });
     return;
   }
   // The coordinator starts each download itself, so it owns macOS staging and quiet failures.
@@ -166,8 +251,10 @@ export function startUpdater(signals = null) {
   const packageType = linuxPackageType({ readMarker: (file) => (existsSync(file) ? readFileSync(file, "utf8") : null) });
   const handOff = HAND_OFF_TYPES.has(packageType);
   // On macOS this also starts Squirrel.Mac's native staging at once; a system package is never installed on quit.
-  autoUpdater.autoInstallOnAppQuit = !handOff;
-  const elevated = packageType === "deb" && canInstallElevated();
+  quitInstalls = !handOff;
+  applyQuitInstall();
+  // A password prompt only helps where its script's `apt-get` exists; elsewhere it fails as "polkit said no".
+  const elevated = packageType === "deb" && packageManagerFor("deb") !== null && canInstallElevated();
   setState({ installMode: handOff && !elevated ? "handoff" : "restart" });
   updaterCoordinator = createUpdaterCoordinator(autoUpdater, setState, {
     handOffInstall: handOff ? handOffDownloadedPackage(packageType) : null,
@@ -179,11 +266,18 @@ export function startUpdater(signals = null) {
     launched();
     quiet = createQuietInstall({ updater: updaterCoordinator, signals, record: quietRecord(), version: app.getVersion(),
       log: (line) => autoUpdater.logger?.info?.(line) });
-    setInterval(() => void quiet?.look(), LOOK_EVERY_MS).unref?.();
-    signals.watch(() => quiet?.look());
+    setInterval(whenAutomatic(() => quiet?.look()), LOOK_EVERY_MS).unref?.();
+    signals.watch(whenAutomatic(() => quiet?.look()));
     setState({});
   }
 
-  setTimeout(() => void updaterCoordinator?.check(), 15_000).unref?.();
-  setInterval(() => void updaterCoordinator?.check(), 60 * 60 * 1000).unref?.();
+  setTimeout(whenAutomatic(() => updaterCoordinator?.check()), 15_000).unref?.();
+  setInterval(whenAutomatic(() => updaterCoordinator?.check()), 60 * 60 * 1000).unref?.();
+}
+
+function setAutomatic(on) {
+  prefs?.setAutoUpdates(on);
+  applyQuitInstall();
+  setState({});
+  if (on) void updaterCoordinator?.check();
 }

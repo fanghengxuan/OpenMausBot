@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { childEnv } from "../testing/omb-env.ts";
 import { ToolResults } from "../tool-results.ts";
 import { waitForExit } from "../testing/cleanup.ts";
+import { fullInputSchema } from "./agents-catalog.ts";
 
 const PROXY = join(dirname(fileURLToPath(import.meta.url)), "agents-proxy.ts");
 const TOKEN = "test-comms-token";
@@ -42,15 +43,20 @@ const DONE_ASSIGNMENT = {
   children: [], inbox: [],
 };
 let lastAssignmentStatusUrl: string | null = null;
+let lastModelsUrl: string | undefined;
 let assignmentStatusResponse: unknown = DONE_ASSIGNMENT;
 let assignmentStatusCode = 200;
 let lastThreadBody: any = null;
 let threadCalls = 0;
+let threadsList: unknown = { threads: [] };
+let closeReply: unknown = {};
+let lastThreadsUrl = "";
 let threadResponse: unknown = { threadId: "thread-new", title: "QA: PR #1", botId: "bot-asker", botName: "Asker", self: true, state: "running", limit: 3 };
 let computerRequests: { method: string; url: string; body: unknown }[] = [];
 let computerResponse: unknown = { current: "local", available: ["local", "vm"] };
 let computerStatus = 200;
 let lastCreateBody: any = null;
+let createBotExtra: Record<string, unknown> = {};
 let lastCreateRoomBody: unknown = null;
 let lastManageRoomBody: unknown = null;
 let lastCredentialBody: any = null;
@@ -150,7 +156,7 @@ function setProposalResponse(tool: string, response: unknown) {
 
 const proposalCases = [
   { tool: "propose_profile", args: { name: "Kiwi" } },
-  { tool: "propose_team_setup", args: { operations: [] } },
+  { tool: "propose_team_setup", args: { reason: "Fixture plan", operations: [{ action: "update", botId: "bot-helper", fields: { title: "Fixture" } }] } },
   { tool: "propose_bot_deletion", args: { bot_id: "bot-helper", reason: "User requested deletion" } },
   { tool: "skill_manage", args: { action: "create", skill_md: "---\nname: fixture-skill\ndescription: Fixture only\n---\n# Fixture\n", source: "conversation" } },
   { tool: "skill_manage", args: { action: "update", skill_name: "fixture-skill", skill_md: "---\nname: fixture-skill\ndescription: Updated fixture\n---\n# Fixture\n", source: "conversation" } },
@@ -258,6 +264,23 @@ beforeAll(async () => {
       res.end(JSON.stringify(assignmentStatusResponse));
       return;
     }
+    if (req.method === "GET" && req.url?.startsWith("/api/internal/models")) {
+      lastModelsUrl = req.url;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ current: { instanceId: "claude", model: "claude-sonnet-5" }, engines: [{ instanceId: "codex", name: "Codex", models: ["gpt-5.5"] }] }));
+      return;
+    }
+    if (req.method === "GET" && req.url?.startsWith("/api/internal/threads?")) {
+      lastThreadsUrl = req.url;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(threadsList));
+      return;
+    }
+    if (req.method === "POST" && /^\/api\/internal\/threads\/[\w-]+\/close$/.test(req.url ?? "")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(closeReply));
+      return;
+    }
     if (req.method === "POST" && req.url === "/api/internal/threads") {
       let data = "";
       req.on("data", (c) => (data += c));
@@ -285,7 +308,7 @@ beforeAll(async () => {
       req.on("end", () => {
         lastCreateBody = JSON.parse(data);
         res.writeHead(201, { "content-type": "application/json" });
-        res.end(JSON.stringify({ id: "bot-designer", name: "Pixel", section: "Work", modelSelection: lastCreateBody.modelSelection }));
+        res.end(JSON.stringify({ id: "bot-designer", name: "Pixel", section: "Work", modelSelection: lastCreateBody.modelSelection, ...createBotExtra }));
       });
       return;
     }
@@ -455,11 +478,12 @@ beforeAll(async () => {
       OMB_BOT_ID: "bot-asker",
       OMB_THREAD_ID: "thread-asker-routine",
       OMB_COMMS_TOKEN: TOKEN,
-      OMB_TURN_DEPTH: "0",
       OMB_SKILL_AUTHORING_ENABLED: "1",
       OMB_SHARED_COMPUTERS_ENABLED: "1",
       // A Chief's turn, so the Chief-only team tools are mounted too.
       OMB_CHIEF_OF_STAFF: "1",
+      // A person's own request, which may pick its computer.
+      OMB_COMPUTER_SELECTION: "1",
     },
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -495,17 +519,16 @@ describe("agents-proxy MCP surface", () => {
         expect(description).toContain("If applied, continue the requested work without another confirmation");
         expect(description).toContain("Only a pending result requires ending the turn");
       } else {
-        expect(description).toContain("it applies immediately at every access level, and the person sees it with an Undo where possible");
-        expect(description).toContain("If applied, continue the work without another confirmation");
-        expect(description).toContain("Only a pending result (a Cloud conversation its owner did not drive)");
+        expect(description).toContain("It applies at once, with an Undo where possible: read the result before saying it did.");
+        // A Chief's team setup may set a bot's MCP servers, so it names that instead.
+        if (tool === "propose_team_setup") expect(description).toContain("mcpServers sets an existing bot's MCP servers; no other execution permission changes.");
+        else expect(description).toContain("It never raises another bot's execution permissions.");
       }
-      expect(description).toContain("Never claim success without an applied result");
-      expect(description).toContain("does not elevate another bot's execution permissions");
     }
     const credential = list.result.tools.find((entry: { name: string }) => entry.name === "request_credential");
-    expect(credential.description).toContain("after the user saves or declines");
+    expect(credential.description).toContain("you resume when they save or decline");
     expect(credential.description).not.toContain("apply the change immediately");
-    for (const name of ["create_room", "manage_room"]) {
+    for (const name of ["manage_room"]) {
       const description = list.result.tools.find((entry: { name: string }) => entry.name === name).description;
       expect(description).toContain("Follow the tool result under the effective access level");
       expect(description).not.toContain("If peer approval is enabled");
@@ -542,7 +565,7 @@ describe("agents-proxy MCP surface", () => {
 
   it.each(["failed", "cancelled", "denied"])("does not misreport a %s team result as applied or pending", async state => {
     teamRequestResponse = { state, result: { state, error: "Fixture target changed", bots: [], newTeams: [] } };
-    const response = await callTool("propose_team_setup", { operations: [] });
+    const response = await callTool("propose_team_setup", { reason: "Fixture plan", operations: [{ action: "update", botId: "bot-helper", fields: { title: "Fixture" } }] });
     expect(response.result.isError).toBe(true);
     expect(response.result.content[0].text).toContain("Fixture target changed");
     expect(response.result.content[0].text).toContain("Do not claim it was applied");
@@ -625,63 +648,78 @@ describe("agents-proxy MCP surface", () => {
       "coordinate_bots",
       "assignment_status",
       "list_bots",
+      "usage_limits",
       "list_rooms",
       "select_computer",
       "list_threads",
       "close_thread",
+      "rename_thread",
+      "set_main_thread",
+      "chat_folders",
+      "run_workflow",
+      "workflow_edit",
       "start_thread",
+      "burst",
+      "list_models",
       "vm_exec",
       "attach_file",
       "show_widget",
-      "update_widget",
+      "show_draft",
       "show_html",
-      "update_html",
       "publish_page",
       "unpublish_page",
       "post_to_room",
+      "post_to_thread",
       "create_bot",
       "list_team_setup",
       "list_team_library",
       "propose_team_setup",
       "propose_bot_deletion",
-      "create_room",
       "manage_room",
       "request_credential",
       "request_sign_in",
       "fill_login",
       "decide",
       "extract",
+      "what_changed",
+      "message_person",
       "report_bug",
+      "share",
       "memory_update",
       "retry_thread",
       "memory_log",
       "session_search",
-      "session_read",
-      "list_triggers",
-      "list_trigger_events",
-      "create_trigger",
-      "manage_trigger",
+      "trigger_info",
+      "trigger",
+      "delete_trigger",
+      "wait_until",
+      "list_waits",
+      "cancel_wait",
+      "check_back",
       "propose_profile",
       "propose_model",
       "propose_team_memory",
       "skills_list",
       "skill_manage",
-      "add_mcp_server",
+      "mcp_server",
+      "app_settings",
     ]);
     const tool = (name: string) => list.result.tools.find((entry: { name: string }) => entry.name === name);
     const coordinate = tool("coordinate_bots");
     expect(coordinate.description).toContain("The one way to hand work on");
-    expect(coordinate.description).toContain("consult true asks a question");
-    expect(coordinate.description).toContain('reply "none" is a one-way notice');
-    expect(coordinate.description).toContain("never call assignment_status in the same turn");
-    expect(Object.keys(coordinate.inputSchema.properties)).toEqual(["group_id", "bot_ids", "message", "reason", "rework", "thread", "title", "in_my_folder", "reply", "consult", "done_when"]);
-    expect(coordinate.inputSchema.properties.thread.enum).toEqual(["standing", "new"]);
+    expect(coordinate.description).toContain("Results return here and resume you, so end your turn after sending");
+    expect(coordinate.description).toContain("Never target whoever assigned you this work or anyone above it");
+    expect(coordinate.inputSchema.properties.reply.description).toContain("one-way notice");
+    expect(coordinate.inputSchema.properties.consult.description).toContain("acting on nothing");
+    expect(Object.keys(coordinate.inputSchema.properties)).toEqual(["group_id", "bot_ids", "message", "reason", "rework", "thread", "title", "in_my_folder", "reply", "consult", "done_when", "answers", "files"]);
+    expect(coordinate.inputSchema.properties.thread).toEqual({ type: "string", description: expect.stringContaining("new (its own history and run)") });
     expect(coordinate.inputSchema.properties.reply.enum).toEqual(["resume", "none"]);
     expect(coordinate.inputSchema.properties.consult.type).toBe("boolean");
     const status = tool("assignment_status");
     expect(status.description).toContain("Read-only");
     expect(status.description).toContain("never needs this to wait");
-    expect(status.inputSchema.properties.wait_ms).toMatchObject({ type: "integer", minimum: 0, maximum: 240_000 });
+    expect(status.inputSchema.properties.wait_ms).toEqual({ type: "integer", description: expect.stringContaining("at most 240000") });
+    expect(fullInputSchema("assignment_status")).toMatchObject({ properties: { wait_ms: { type: "integer", minimum: 0 } } });
     expect(status.inputSchema.required ?? []).toEqual([]);
     expect(JSON.stringify(list.result.tools)).not.toMatch(/Brief synchronous consultation|DEFAULT FOR ASSIGNING WORK|BLOCKING status tool|Never call it in the same turn as delegate_bot|Deprecated alias/);
     for (const name of ["post_to_room", "create_bot", "retry_thread", "list_bots"]) {
@@ -689,9 +727,12 @@ describe("agents-proxy MCP surface", () => {
       expect(tool(name).description, name).not.toMatch(/\b(delegate_bot|ask_bot)\b/);
     }
     const credential = tool("request_credential");
-    expect(credential.description).toContain("the app shows a secure entry card, as does a freshly QR-paired phone");
-    expect(credential.description).toContain("1Password service account token (onePasswordToken)");
-    expect(credential.description).toContain("Never claim a secure field opened unless this request succeeds");
+    expect(credential.description).toContain("on a secure card in the app or a QR-paired phone, never in chat");
+    expect(credential.description).toContain("onePasswordToken: a 1Password service account token");
+    expect(credential.description).toContain("You never see the value");
+    expect(Object.keys(credential.inputSchema.properties)).toEqual(["credential_id", "address", "label", "reason", "placeholder", "delivery", "replace"]);
+    expect(credential.inputSchema.properties.address.description).toMatch(/^credential_id email only/);
+    expect(credential.inputSchema.required).toBeUndefined();
   });
 
   it("select_computer inspects actual choices with a GET when no target is given", async () => {
@@ -744,9 +785,9 @@ describe("agents-proxy MCP surface", () => {
     const readNames = [
       "tool_result_read",
       "list_shared_computers",
-      "assignment_status", "list_bots", "list_rooms", "list_threads",
-      "list_team_setup",
-      "session_search", "session_read", "list_triggers", "list_trigger_events", "skills_list",
+      "assignment_status", "list_bots", "usage_limits", "list_rooms", "list_threads",
+      "list_models", "list_team_setup",
+      "what_changed", "session_search", "trigger_info", "list_waits", "skills_list",
     ];
     expect(list.result.tools.filter((tool: any) => tool.annotations?.readOnlyHint)
       .map((tool: any) => tool.name)).toEqual(readNames);
@@ -766,8 +807,10 @@ describe("agents-proxy MCP surface", () => {
 
   it("publishes a flat trigger schedule schema that survives provider conversion", async () => {
     const list = await rpc("tools/list");
-    const create = list.result.tools.find((t: { name: string }) => t.name === "create_trigger");
-    expect(create.inputSchema.required).toEqual(["when", "name", "instructions"]);
+    const create = list.result.tools.find((t: { name: string }) => t.name === "trigger");
+    expect(create.inputSchema.required).toEqual(["action"]);
+    expect(create.inputSchema.properties.action.enum).toEqual(["create", "update", "pause", "resume", "run_now"]);
+    expect(Object.keys(create.inputSchema.properties)).not.toContain("changes");
     expect(create.inputSchema.properties.when.enum).toEqual(["schedule", "app_event", "webhook", "limit_reset"]);
     expect(create.inputSchema.properties.repeat.enum).toEqual(["once", "every_reset"]);
     const schedule = create.inputSchema.properties.schedule;
@@ -778,7 +821,8 @@ describe("agents-proxy MCP surface", () => {
     expect(schedule.properties.expression.description).toContain("0 9 L * *");
     expect(schedule.properties.expression.description).toContain("MON#2");
     expect(schedule.properties.timeZone.description).toContain("IANA");
-    expect(create.description).toContain("never ask for confirmation first");
+    expect(create.description).toContain("Create it in this turn, without asking to confirm");
+    expect(fullInputSchema("trigger")).toMatchObject({ properties: { timeout_minutes: { minimum: 5, maximum: 240 }, schedule: { properties: { every_minutes: { minimum: 5, maximum: 1_440 } } } } });
     expect(schedule.properties.weekdays.items.enum).toEqual([
       "monday",
       "tuesday",
@@ -789,18 +833,18 @@ describe("agents-proxy MCP surface", () => {
       "sunday",
     ]);
     expect(create.inputSchema.properties).not.toHaveProperty("duration_minutes");
-    expect(create.inputSchema.properties.timeout_minutes).toMatchObject({ minimum: 5, maximum: 240 });
+    expect(create.inputSchema.properties.timeout_minutes.description).toContain("5 to 240");
     expect(create.inputSchema.properties.continuity).toMatchObject({ type: "boolean" });
     expect(create.inputSchema.properties.run_on_startup).toMatchObject({ type: "boolean" });
     expect(create.inputSchema.properties.clear_timeout.type).toBe("boolean");
-    expect(schedule.properties.every_minutes).toMatchObject({ minimum: 5, maximum: 1_440 });
+    expect(schedule.properties.every_minutes.description).toContain("5 to 1440");
     expect(schedule.properties.window_start.type).toBe("string");
     expect(schedule.properties.window_end.type).toBe("string");
     expect(schedule.properties.ends_at.type).toBe("string");
     expect(schedule.properties.every_day.type).toBe("boolean");
     expect(schedule.properties.all_day.type).toBe("boolean");
     expect(schedule.properties.never_ends.type).toBe("boolean");
-    expect(create.description).toContain("Edit, Pause and Undo");
+    expect(create.description).toContain("delete_trigger only at the person's request");
   });
 
   it("list_bots renders the roster and authenticates with the shared token", async () => {
@@ -912,6 +956,13 @@ describe("agents-proxy MCP surface", () => {
     execResponse = { exitCode: 0, stdout: "PDF_OK\n", stderr: "", timedOut: false };
   });
 
+  it("answers a call whose arguments hold a raw U+2028 or U+2029, which JSON.stringify leaves unescaped", async () => {
+    const command = "printf 'a\u2028b\u2029c'";
+    const reply = await callTool("vm_exec", { command });
+    expect(reply.result.content[0].text).toBe("exit code 0\n--- stdout ---\nPDF_OK");
+    expect(lastExecBody).toEqual({ command });
+  });
+
   it("attach_file sends only the path and name, and tells the model the file is in the chat", async () => {
     const res = await callTool("attach_file", { path: "/home/cua/workspace/report.pdf", name: "Q3 report.pdf" });
     expect(res.result.isError).toBeFalsy();
@@ -949,16 +1000,39 @@ describe("agents-proxy MCP surface", () => {
     expect(postCalls).toBe(before + 4);
   });
 
-  it("start_thread: a job on yourself, with the one bot_id it accepts, and the teammate case pointed at coordinate_bots", async () => {
+  it("start_thread: a job on yourself, naming no bot, and the teammate case pointed at coordinate_bots", async () => {
     const list = await rpc("tools/list");
     const start = list.result.tools.find((tool: { name: string }) => tool.name === "start_thread");
     expect(start.inputSchema.required).toEqual(["title", "message"]);
-    expect(Object.keys(start.inputSchema.properties)).toEqual(["title", "message", "bot_id", "folder"]);
-    expect(start.inputSchema.properties.bot_id).toEqual({ type: "string", enum: ["bot-asker"], description: "Leave out, or use your own bot ID. For teammates use coordinate_bots." });
+    expect(Object.keys(start.inputSchema.properties)).toEqual(["title", "message", "folder", "model_selection", "report_back"]);
     expect(start.description).toContain("Open a separate job on yourself");
     expect(start.description).toContain('use coordinate_bots for teammates (thread "new" opens a fresh thread on them)');
     expect(start.description).toContain("do not retry it");
     expect(start.description).not.toMatch(/\b(delegate_bot|ask_bot)\b/);
+  });
+
+  it.each(["bot", "botId", "toBotId", "bot_ids", "reportBack"])("start_thread refuses unknown %s before creating a task", async (key) => {
+    const before = threadCalls;
+    const res = await callTool("start_thread", { title: "Review", message: "Review the patch.", [key]: "Helper" });
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toContain(`unknown arguments "${key}"`);
+    expect(res.result.content[0].text).toContain("coordinate_bots with bot_ids from list_bots");
+    expect(threadCalls).toBe(before);
+  });
+
+  it.each([null, "", "   ", 42, ["bot-helper"], { id: "bot-helper" }])("start_thread refuses an invalid legacy bot_id %j instead of falling back to itself", async (bot_id) => {
+    const before = threadCalls;
+    const res = await callTool("start_thread", { title: "Review", message: "Review the patch.", bot_id });
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toContain("bot_id must be a non-empty bot ID");
+    expect(threadCalls).toBe(before);
+  });
+
+  it("start_thread does not ignore a conflicting recipient alias beside a valid legacy bot_id", async () => {
+    const before = threadCalls;
+    const res = await callTool("start_thread", { title: "Review", message: "Review the patch.", bot_id: "bot-helper", bot: "Another helper" });
+    expect(res.result.isError).toBe(true);
+    expect(threadCalls).toBe(before);
   });
 
   it("start_thread on a teammate is a hand-off into a fresh thread: the receipt's thread and assignment id, no deprecation line", async () => {
@@ -974,8 +1048,36 @@ describe("agents-proxy MCP surface", () => {
       expect(text).toContain("do not check or wait for it in this turn");
       expect(text).not.toMatch(/Deprecated|alias/);
       expect(lastThreadBody).toEqual({
-        fromBotId: "bot-asker", fromThreadId: "thread-asker-routine", title: "QA: PR #9", message: "Review the login fix.", depth: 0, toBotId: "bot-helper",
+        fromBotId: "bot-asker", fromThreadId: "thread-asker-routine", title: "QA: PR #9", message: "Review the login fix.", toBotId: "bot-helper",
       });
+    } finally {
+      threadResponse = previous;
+    }
+  });
+
+  it("list_models forwards search and hands back the server's menu as is", async () => {
+    const res = await callTool("list_models", { search: " gpt 5.5 " });
+    expect(res.result.isError).toBeFalsy();
+    expect(lastModelsUrl).toBe("/api/internal/models?search=gpt%205.5");
+    expect(JSON.parse(res.result.content[0].text)).toMatchObject({ engines: [{ instanceId: "codex", models: ["gpt-5.5"] }] });
+    await callTool("list_models", {});
+    expect(lastModelsUrl).toBe("/api/internal/models");
+  });
+
+  it("start_thread on another model forwards the model and report_back, and says the result resumes the opener", async () => {
+    const previous = threadResponse;
+    threadResponse = { receipts: [{ botId: "bot-asker", outcome: "queued", detail: "handed to the coordinator", requestId: "asg-own-1", threadId: "thread-own" }],
+      self: true, reportBack: true, title: "Review: GPT", botId: "bot-asker", threadId: "thread-own", requestId: "asg-own-1" };
+    try {
+      const modelSelection = { instanceId: "codex", model: "gpt-5.5", effort: "high" };
+      const res = await callTool("start_thread", { title: "Review: GPT", message: "Review the diff.", model_selection: modelSelection, report_back: true });
+      const text = res.result.content[0].text;
+      expect(res.result.isError).toBeFalsy();
+      expect(text).toContain("Opened thread #Review: GPT on yourself [thread id: thread-own].");
+      expect(text).toContain("its result comes back to this conversation and resumes you automatically (assignment id: asg-own-1)");
+      expect(text).toContain("finish your turn");
+      expect(lastThreadBody).toEqual({ fromBotId: "bot-asker", fromThreadId: "thread-asker-routine", title: "Review: GPT", message: "Review the diff.",
+        modelSelection, reportBack: true });
     } finally {
       threadResponse = previous;
     }
@@ -992,7 +1094,6 @@ describe("agents-proxy MCP surface", () => {
       fromThreadId: "thread-asker-routine",
       title: "QA: PR #1",
       message: "Review the login fix.",
-      depth: 0,
     });
     threadResponse = { threadId: "thread-two", title: "QA: PR #2", botId: "bot-asker", botName: "Asker", self: true, state: "queued", position: 2, limit: 3 };
     const queued = await callTool("start_thread", { title: "QA: PR #2", message: "Review the signup fix.", folder: "QA" });
@@ -1042,6 +1143,21 @@ describe("agents-proxy MCP surface", () => {
       role: "Product designer",
       instructions: "Design and review the user experience.",
     });
+  });
+
+  it("tells the Chief when the new bot has no cloud computer yet, so handed work runs without one", async () => {
+    const plain = await callTool("create_bot", { name: "Pixel", role: "Product designer", instructions: "Design." });
+    expect(plain.result.content[0].text).not.toContain("cloud computer");
+    createBotExtra = { noCloudComputerYet: true };
+    try {
+      const res = await callTool("create_bot", { name: "Pixel", role: "Product designer", instructions: "Design." });
+      const text = res.result.content[0].text;
+      expect(text).toContain("Created @Pixel in Work");
+      expect(text).toContain("@Pixel has no cloud computer yet");
+      expect(text).toContain("tell the person");
+    } finally {
+      createBotExtra = {};
+    }
   });
 
   it("passes an explicit specialist model selection intact and reports the applied model", async () => {
@@ -1148,6 +1264,23 @@ describe("agents-proxy MCP surface", () => {
     expect(lastFillBody).toEqual({ fromBotId: "bot-asker", fromThreadId: "thread-asker-routine" });
   });
 
+  it("asks for any other secret by its name, reason and delivery, never its value", async () => {
+    const res = await callTool("request_credential", { label: "Stripe secret key", reason: "To create test charges.", placeholder: "sk_test_…", delivery: "file" });
+    expect(res.result.isError).toBeFalsy();
+    expect(res.result.content[0].text).toMatch(/^A secure card for OpenCode API key is now in this conversation, in the app and on a QR-paired phone, and the person was notified\. If they can't find it, tell them it is in this conversation, and the notification opens it\. End this turn now/u);
+    expect(lastCredentialBody).toEqual({
+      fromBotId: "bot-asker",
+      fromThreadId: "thread-asker-routine",
+      label: "Stripe secret key",
+      reason: "To create test charges.",
+      placeholder: "sk_test_…",
+      delivery: "file",
+      replace: false,
+    });
+    await callTool("request_credential", { label: "Stripe secret key", reason: "The saved key was refused.", delivery: "ref", replace: true });
+    expect(lastCredentialBody).toMatchObject({ label: "Stripe secret key", delivery: "ref", replace: true });
+  });
+
   it("rejects credential ids outside the fixed allowlist locally", async () => {
     lastCredentialBody = null;
     const res = await callTool("request_credential", { credential_id: "arbitrary.config.path" });
@@ -1161,17 +1294,19 @@ describe("agents-proxy MCP surface", () => {
     expect(JSON.stringify(tool.inputSchema)).not.toMatch(/"(oneOf|anyOf|allOf|const|format)":/);
   });
 
-  it("assignment_status relays the harness's refusal to read an assignment handed out this turn", async () => {
+  it("assignment_status passes on an assignment sent this turn, and keeps a real failure a failure", async () => {
     // Which turn made it is the harness's to know: a warm proxy serves many.
     assignmentStatusCode = 409;
-    assignmentStatusResponse = { error: "Assignment asg-abc123 was handed out during this turn. Finish your response now so the teammate can work; its result returns to this conversation and resumes you. Do not check or wait for it until a later turn." };
+    assignmentStatusResponse = { error: "Assignment asg-abc123 was handed out during this turn. Finish your response now so the teammate can work; its result returns to this conversation and resumes you. Do not check or wait for it until a later turn.", sentThisTurn: true };
     try {
       lastAssignmentStatusUrl = null;
       const status = await callTool("assignment_status", { id: "asg-abc123", wait_ms: 240_000 });
-      expect(status.result.isError).toBe(true);
+      expect(status.result.isError).toBeFalsy();
       expect(status.result.content[0].text).toContain("handed out during this turn");
       expect(status.result.content[0].text).toContain("Finish your response now");
       expect(lastAssignmentStatusUrl).toBe("/api/internal/assignment-status?id=asg-abc123&wait_ms=240000");
+      assignmentStatusResponse = { error: "Assignment asg-abc123 was handed out during this turn. Finish your response now so the teammate can work; its result returns to this conversation and resumes you. Do not check or wait for it until a later turn." };
+      expect((await callTool("assignment_status", { id: "asg-abc123" })).result.isError).toBe(true);
     } finally {
       assignmentStatusCode = 200;
       assignmentStatusResponse = DONE_ASSIGNMENT;
@@ -1217,7 +1352,61 @@ describe("agents-proxy MCP surface", () => {
     assignmentStatusResponse = DONE_ASSIGNMENT;
   });
 
-  it("assignment_status with an id renders status, outcome, the result head and the assignment's own hand-offs", async () => {
+  it("assignment_status and list_threads say why a queued handoff has not started, with its handoff id", async () => {
+    const waiting = "waiting for a free thread slot: Ops is already running 3 of 3 threads at once";
+    assignmentStatusResponse = { outstanding: [{ id: "asg-q", botId: "bot-ops", botName: "Ops", status: "queued", waiting }] };
+    threadsList = { threads: [{ threadId: "t-q", botId: "bot-ops", botName: "Ops", title: "Export CSV", state: "queued", waiting, delegationId: "asg-q", own: false, unread: false, openedAt: 1 }] };
+    try {
+      expect((await callTool("assignment_status", {})).result.content[0].text).toContain(`- asg-q → @Ops: queued, not started yet: ${waiting}`);
+      expect((await callTool("list_threads", {})).result.content[0].text).toContain(`#Export CSV (on @Ops, queued: ${waiting}) [thread id: t-q] [delegation id: asg-q]`);
+    } finally {
+      assignmentStatusResponse = DONE_ASSIGNMENT;
+      threadsList = { threads: [] };
+    }
+  });
+
+  it("close_thread and list_threads say whether a thread is archived, and a repeat close says it was already closed", async () => {
+    try {
+      closeReply = { closed: true, threadId: "t-1", title: "Export CSV", botName: "Ops", archived: false };
+      expect((await callTool("close_thread", { thread_id: "t-1" })).result.content[0].text)
+        .toBe("Closed #Export CSV on @Ops. It stays in the person's sidebar, idle, with a note that you closed it.");
+      closeReply = { closed: true, threadId: "t-1", title: "Export CSV", botName: "Ops", archived: true };
+      expect((await callTool("close_thread", { thread_id: "t-1" })).result.content[0].text)
+        .toBe("Closed #Export CSV on @Ops. It was archived already, so it stays out of the person's sidebar, with a note that you closed it.");
+      closeReply = { closed: true, alreadyClosed: true, threadId: "t-1", title: "Export CSV", botName: "Ops", closedBy: "Clive", archived: true };
+      expect((await callTool("close_thread", { thread_id: "t-1" })).result.content[0].text)
+        .toBe("#Export CSV on @Ops was already closed by @Clive, so nothing changed. It is archived: it is no longer in the person's sidebar.");
+      closeReply = { closed: true, alreadyClosed: true, threadId: "t-1", title: "Export CSV", botName: "Ops", closedBy: "Clive", archived: false };
+      expect((await callTool("close_thread", { thread_id: "t-1" })).result.content[0].text)
+        .toBe("#Export CSV on @Ops was already closed by @Clive, so nothing changed. It stays in the person's sidebar, idle.");
+      threadsList = { threads: [{ threadId: "t-1", botId: "bot-ops", botName: "Ops", title: "Export CSV", state: "closed", archived: true, own: false, unread: false, openedAt: 1 }] };
+      expect((await callTool("list_threads", {})).result.content[0].text)
+        .toBe("Threads, newest first:\n- #Export CSV (on @Ops, closed, archived: no longer in the person's sidebar) [thread id: t-1]");
+    } finally {
+      closeReply = {};
+      threadsList = { threads: [] };
+    }
+  });
+
+  it("list_threads names the next page when more threads are left, and asks for the page it is given", async () => {
+    const row = { threadId: "t-1", botId: "bot-a", botName: "A", title: "Event 1", state: "idle", own: true, unread: false, openedAt: 1 };
+    threadsList = { threads: [row], total: 101, page: 1, pageSize: 100 };
+    try {
+      expect((await callTool("list_threads", {})).result.content[0].text).toContain("Showing 1-1 of 101. For older ones call list_threads with page 2.");
+      threadsList = { threads: [row], total: 101, page: 2, pageSize: 100 };
+      const last = (await callTool("list_threads", { page: 2 })).result.content[0].text;
+      expect(new URL(lastThreadsUrl, "http://x").searchParams.get("page")).toBe("2");
+      expect(last).toContain("#Event 1");
+      expect(last).not.toContain("Showing");
+      threadsList = { threads: [], total: 101, page: 3, pageSize: 100 };
+      expect((await callTool("list_threads", { page: 3 })).result.content[0].text).toBe("No threads on page 3: there are 101, 100 to a page.");
+      expect((await callTool("list_threads", { page: 0 })).result.content[0].text).toContain("was not run");
+    } finally {
+      threadsList = { threads: [] };
+    }
+  });
+
+  it("assignment_status with an id renders status, outcome, the result and the assignment's own hand-offs", async () => {
     assignmentStatusResponse = {
       assignment: { id: "asg-9", botId: "bot-helper", botName: "Helper", status: "failed", outcome: "provider_error", outcomeDetail: "the engine exited early", result: "x".repeat(2_500) },
       children: [{ id: "asg-9-1", botId: "bot-quill", botName: "Quill", status: "completed", outcome: "done" }],
@@ -1228,13 +1417,48 @@ describe("agents-proxy MCP surface", () => {
     const text = res.result.content[0].text;
     expect(res.result.isError).toBeFalsy();
     expect(text).toContain("Assignment asg-9 → @Helper: failed (provider_error): the engine exited early");
-    expect(text).toContain(`Result (first part): ${"x".repeat(2_000)}`);
-    expect(text).not.toContain("x".repeat(2_001));
+    expect(text).toContain(`Result: ${"x".repeat(2_500)}`);
     expect(text).toContain("Its own hand-offs:\n- asg-9-1 → @Quill: completed");
     expect(text).not.toContain("not settled");
     expect(text).not.toMatch(/Deprecated/);
     expect(lastAssignmentStatusUrl).toBe("/api/internal/assignment-status?id=asg-9");
     assignmentStatusResponse = DONE_ASSIGNMENT;
+  });
+
+  it("assignment_status saves a result too long to show, and its end reads back with tool_result_read", async () => {
+    const result = `${"x".repeat(30_000)} END-OF-RESULT`;
+    assignmentStatusResponse = { assignment: { id: "asg-8", botId: "bot-helper", botName: "Helper", status: "completed", result }, children: [], inbox: [] };
+    try {
+      const preview = (await callTool("assignment_status", { id: "asg-8" })).result.content[0].text;
+      expect(preview).not.toContain("END-OF-RESULT");
+      const id = /tool_result_read with id "(r-[0-9a-f-]{36})" and offset (\d+)/.exec(preview);
+      expect(id).not.toBeNull();
+      let rest = "";
+      for (let offset = Number(id![2]), pages = 0; pages < 5; pages++) {
+        const page = (await callTool("tool_result_read", { id: id![1], offset })).result.content[0].text;
+        rest += page;
+        const next = /offset (\d+)\.\]$/.exec(page);
+        if (!next) break;
+        offset = Number(next[1]);
+      }
+      expect(rest).toContain("END-OF-RESULT");
+    } finally {
+      assignmentStatusResponse = DONE_ASSIGNMENT;
+    }
+  });
+
+  it("assignment_status on a hand-off sent from another own chat says its result does not resume this one", async () => {
+    const running = { assignment: { id: "asg-7", botId: "bot-helper", botName: "Helper", status: "running" }, children: [], inbox: [] };
+    try {
+      assignmentStatusResponse = running;
+      expect((await callTool("assignment_status", { id: "asg-7" })).result.content[0].text).toContain("Its result resumes you on its own");
+      assignmentStatusResponse = { ...running, sentElsewhere: true };
+      const text = (await callTool("assignment_status", { id: "asg-7" })).result.content[0].text;
+      expect(text).toContain("It was sent from another of your chats, so its result returns there and does not resume you here");
+      expect(text).not.toContain("resumes you on its own");
+    } finally {
+      assignmentStatusResponse = DONE_ASSIGNMENT;
+    }
   });
 
   it("assignment_status long-polls with wait_ms, capped at 240000, and refuses a bad wait", async () => {
@@ -1261,9 +1485,10 @@ describe("agents-proxy MCP surface", () => {
       expect(missing.result.isError).toBe(true);
       expect(missing.result.content[0].text).toContain("No assignment asg-gone is known here");
       assignmentStatusCode = 403;
+      assignmentStatusResponse = { error: "it was handed off by another bot" };
       const foreign = await callTool("assignment_status", { id: "asg-theirs" });
       expect(foreign.result.isError).toBe(true);
-      expect(foreign.result.content[0].text).toContain("Assignment asg-theirs is not this conversation's");
+      expect(foreign.result.content[0].text).toBe("Assignment asg-theirs can't be read here: it was handed off by another bot.");
     } finally {
       assignmentStatusCode = 200;
       assignmentStatusResponse = DONE_ASSIGNMENT;
@@ -1305,7 +1530,7 @@ describe("agents-proxy MCP surface", () => {
     const tools = await rpc("tools/list");
     const schema = tools.result.tools.find((tool: { name: string }) => tool.name === "memory_update").inputSchema;
     // No pattern on free-text params: constrained decoding collapses a patterned field to a minimal satisfier.
-    expect(schema.properties.text).toMatchObject({ minLength: 1, maxLength: 1000 });
+    expect(fullInputSchema("memory_update")).toMatchObject({ properties: { text: { minLength: 1, maxLength: 1000 } } });
     expect(schema.properties.text).not.toHaveProperty("pattern");
     memoryStatus = 409;
     memoryResponse = { error: "oldText must match exactly once in the latest memory." };
@@ -1356,7 +1581,7 @@ describe("agents-proxy MCP surface", () => {
     const list = await rpc("tools/list");
     const tool = list.result.tools.find((t: { name: string }) => t.name === "session_search");
     expect(tool.inputSchema.required).toBeUndefined();
-    expect(Object.keys(tool.inputSchema.properties)).toEqual(["query", "since", "until", "limit", "scope"]);
+    expect(Object.keys(tool.inputSchema.properties)).toEqual(["query", "since", "until", "limit", "scope", "thread_id", "message_id"]);
     expect(tool.description).toContain("OWN earlier conversations");
 
     const res = await callTool("session_search", { query: "audit broken links", limit: 5 });
@@ -1370,7 +1595,7 @@ describe("agents-proxy MCP surface", () => {
     expect(text).toContain("[2026-09-04 · this conversation · user · thread thread-asker-routine · message m-now]");
     expect(text).toContain('[2026-09-02 · task "Vendor follow-up" · @Scout (another bot — not your user) · thread thread-asker · message m-peer]');
     expect(text).not.toContain("· user · thread thread-asker ·");
-    expect(text).toContain("call session_read with its thread and message ids");
+    expect(text).toContain("call session_search with its thread_id and message_id");
 
     sessionSearchResponse = { hits: [], memoryHits: [] };
     const empty = await callTool("session_search", { query: "nothing like this" });
@@ -1410,7 +1635,7 @@ describe("agents-proxy MCP surface", () => {
 
   it("session_search lists memory-file hits by file, ahead of conversation hits, and forwards the scope", async () => {
     const list = await rpc("tools/list");
-    expect(list.result.tools.find((t: { name: string }) => t.name === "session_search").inputSchema.properties.scope.enum).toEqual(["all", "conversations", "memory", "team"]);
+    expect(list.result.tools.find((t: { name: string }) => t.name === "session_search").inputSchema.properties.scope.enum).toEqual(["all", "conversations", "memory", "team", "threads"]);
     sessionSearchResponse = {
       hits: [{ threadId: "thread-old", messageId: "m-audit", at: Date.UTC(2026, 8, 1), role: "bot", snippet: "the [audit] found three [broken] [links]", task: "Site audit", current: false }],
       memoryHits: [
@@ -1602,7 +1827,7 @@ describe("agents-proxy MCP surface", () => {
 
   it("advertises VPS-compatible default execution separately from the Boat runner", async () => {
     const list = await rpc("tools/list");
-    const routine = list.result.tools.find((entry: { name: string }) => entry.name === "create_trigger");
+    const routine = list.result.tools.find((entry: { name: string }) => entry.name === "trigger");
     expect(routine.inputSchema.properties.run_on.enum).toEqual(["maus", "box"]);
     expect(routine.inputSchema.properties.run_on.description).toContain("INCLUDING a self-hosted VPS");
   });
@@ -1655,6 +1880,24 @@ describe("agents-proxy MCP surface", () => {
       type: "once",
       at: "2026-09-01T09:00:00+05:30",
     });
+  });
+
+  it("tells a one-time routine given a timeZone that its zone is the offset in at", async () => {
+    lastRoutineRequestBody = null;
+    const res = await callTool("create_trigger", { when: "schedule",
+      name: "One check",
+      instructions: "Check the release page.",
+      schedule: { type: "once", at: "2026-09-01T09:00:00+08:00", timeZone: "Asia/Shanghai" },
+    });
+    expect(res.result.isError).toBe(true);
+    expect(lastRoutineRequestBody).toBeNull();
+    const text = res.result.content[0].text;
+    expect(text).toContain('A once schedule takes no "timeZone"');
+    expect(text).toContain('offset inside "at"');
+    expect(text).not.toContain("Weekly and daily times");
+    const list = await rpc("tools/list");
+    const routine = list.result.tools.find((entry: { name: string }) => entry.name === "trigger");
+    expect(routine.inputSchema.properties.schedule.properties.timeZone.description).toMatch(/^Only for cron/);
   });
 
   it("proposes an interval routine with an optional start anchor", async () => {
@@ -1906,7 +2149,7 @@ describe("agents-proxy MCP surface", () => {
     lastProfileRequestBody = null;
     const res = await callTool("propose_profile", { reason: "asked" });
     expect(res.result.isError).toBe(true);
-    expect(res.result.content[0].text).toContain("needs at least one of name, title, description, soul, cwd, notifications, or speakReplies");
+    expect(res.result.content[0].text).toContain("needs at least one of name, title, description, soul, cwd, notifications, speakReplies, or browserProfile");
     expect(lastProfileRequestBody).toBeNull();
   });
 
@@ -1961,18 +2204,43 @@ describe("agents-proxy MCP surface", () => {
     expect(res.error.code).toBe(-32602);
   });
 
+  it("finds the enabled skills that fit a task, with where to read each, and never a disabled one", async () => {
+    const before = skillsResponse;
+    const invoiceFile = "/data/imported-skills/invoice-reminders/SKILL.md";
+    skillsResponse = {
+      skills: [
+        ...(before as { skills: unknown[] }).skills,
+        { name: "invoice-reminders", description: "Chases unpaid invoices.", enabled: true, listed: false, editable: false, file: invoiceFile, origin: "imported" },
+        { name: "expense-audit", description: "UNREVIEWED expense audit.", enabled: false, editable: false, origin: "imported" },
+      ],
+      staged: [],
+    };
+    try {
+      const listed = await callTool("skills_list", {});
+      expect(listed.result.content[0].text).toContain("invoice-reminders (enabled, imported: read-only, not in your prompt: search to read it)");
+      const found = (await callTool("skills_list", { query: "chase unpaid invoices and expenses" })).result.content[0].text as string;
+      expect(found).toContain(`- invoice-reminders: Chases unpaid invoices. Read ${JSON.stringify(invoiceFile)}.`);
+      expect(found).toContain("- learned-expense: PRIVATE LEARNED INSTRUCTIONS");
+      expect(found).not.toContain("UNREVIEWED");
+      expect(found).not.toContain("file-expense");
+      expect((await callTool("skills_list", { query: "deploy a preview" })).result.content[0].text).toContain("No enabled skill matches");
+    } finally {
+      skillsResponse = before;
+    }
+  });
+
   it("lists, views, and stages skills without enabling them", async () => {
     const list = await rpc("tools/list");
     const manage = list.result.tools.find((t: { name: string }) => t.name === "skill_manage");
     expect(JSON.stringify(manage.inputSchema)).not.toMatch(/"(oneOf|anyOf|allOf|const|format)":/);
-    expect(manage.inputSchema.required).toEqual(["action", "skill_md", "source"]);
-    expect(manage.inputSchema.properties.action.enum).toEqual(["create", "update"]);
+    expect(manage.inputSchema.required).toEqual(["action"]);
+    expect(manage.inputSchema.properties.action.enum).toEqual(["create", "update", "patch", "rename", "import", "enable", "disable", "delete", "teammates"]);
 
     const listed = await callTool("skills_list", {});
     expect(listed.result.content[0].text).toContain("file-expense");
-    expect(listed.result.content[0].text).toContain("file-expense (disabled, imported)");
-    expect(listed.result.content[0].text).toContain("learned-expense (enabled, learned/editable)");
-    expect(listed.result.content[0].text).toContain("team-cut (enabled, learned/editable, shared with your team, revision 0123456789ab)");
+    expect(listed.result.content[0].text).toContain("file-expense (disabled, imported: read-only)");
+    expect(listed.result.content[0].text).toContain("learned-expense (enabled, learned: yours to patch)");
+    expect(listed.result.content[0].text).toContain("team-cut (enabled, learned: yours to patch, shared with your team, revision 0123456789ab)");
     expect(listed.result.content[0].text).toContain("pending-skill");
     expect(listed.result.content[0].text).not.toContain("UNREVIEWED");
     expect(listed.result.content[0].text).not.toContain("PRIVATE LEARNED");
@@ -2034,6 +2302,43 @@ describe("agents-proxy MCP surface", () => {
     expect(missingTarget.result.isError).toBe(true);
     expect(missingTarget.result.content[0].text).toContain("needs skill_name");
     expect(lastSkillStageBody).toBeNull();
+
+    const patched = await callTool("skill_manage", { action: "patch", skill_name: "learned-expense", old_string: "Receipts.", new_string: "Receipts, always." });
+    expect(lastSkillStageBody).toEqual({ fromBotId: "bot-asker", fromThreadId: "thread-asker-routine", action: "patch", skill_name: "learned-expense", skill_md: "",
+      old_string: "Receipts.", new_string: "Receipts, always." });
+    expect(patched.result.content[0].text).toContain("updating skill");
+
+    lastSkillStageBody = null;
+    const patchWithoutPassage = await callTool("skill_manage", { action: "patch", skill_name: "learned-expense", new_string: "x" });
+    expect(patchWithoutPassage.result.isError).toBe(true);
+    expect(patchWithoutPassage.result.content[0].text).toContain("needs old_string");
+    expect(lastSkillStageBody).toBeNull();
+
+    await callTool("skill_manage", { action: "create", skill_md: "---\nname: recaps\ndescription: Use when writing meeting recaps.\n---\n", source: "conversation", person_rules: true });
+    expect(lastSkillStageBody).toMatchObject({ action: "create", person_rules: true });
+
+    lastSkillStageBody = null;
+    const missingSkillMd = await callTool("skill_manage", { action: "create", source: "conversation" });
+    expect(missingSkillMd.result.isError).toBe(true);
+    expect(missingSkillMd.result.content[0].text).toContain("needs skill_md");
+    expect(lastSkillStageBody).toBeNull();
+  });
+
+  it("sends turning a skill on, off or deleting it to the skill stage route", async () => {
+    for (const [action, verb] of [["enable", "turn on"], ["disable", "turn off"], ["delete", "delete"]] as const) {
+      lastSkillStageBody = null;
+      const switched = await callTool("skill_manage", { action, skill_name: " learned-expense " });
+      expect(lastSkillStageBody).toEqual({ fromBotId: "bot-asker", fromThreadId: "thread-asker-routine", action, skill_name: "learned-expense" });
+      expect(switched.result.isError).toBeFalsy();
+      expect(switched.result.content[0].text).toContain(`to ${verb} skill “learned-expense”`);
+      expect(switched.result.content[0].text).toContain("wait for the decision");
+    }
+
+    lastSkillStageBody = null;
+    const unnamed = await callTool("skill_manage", { action: "delete" });
+    expect(unnamed.result.isError).toBe(true);
+    expect(unnamed.result.content[0].text).toContain("needs skill_name to delete a skill");
+    expect(lastSkillStageBody).toBeNull();
   });
 });
 
@@ -2052,7 +2357,7 @@ describe("standing external runtime", () => {
   beforeAll(async () => {
     external = spawn(process.execPath, [PROXY], {
       env: { ...childEnv(), OMB_HARNESS_URL: `http://127.0.0.1:${stubPort}`, OMB_BOT_ID: "bot-asker",
-        OMB_THREAD_ID: "thread-asker-routine", OMB_COMMS_TOKEN: TOKEN, OMB_TURN_DEPTH: "0",
+        OMB_THREAD_ID: "thread-asker-routine", OMB_COMMS_TOKEN: TOKEN,
         OMB_EXTERNAL_RUNTIME: "1", OMB_ROOM_TURN: "1", OMB_OWN_THREAD_CREATION: "1",
         OMB_SKILL_AUTHORING_ENABLED: "1", OMB_SHARED_COMPUTERS_ENABLED: "1" },
       stdio: ["pipe", "pipe", "inherit"],
@@ -2076,9 +2381,9 @@ describe("standing external runtime", () => {
 
   it("sees the same one tool surface as every turn: the switches it sets change nothing", async () => {
     const list = await externalRpc("tools/list");
-    // the main child is a Chief's turn; this one is not, so only the role differs
-    const chiefOnly = ["create_bot", "list_team_setup", "list_team_library", "propose_team_setup", "propose_bot_deletion", "create_room", "manage_room", "retry_thread"];
-    const everyTurn = (await rpc("tools/list")).result.tools.filter((tool: any) => !chiefOnly.includes(tool.name));
+    // the main child is a Chief's turn that may pick its computer; this one is neither, so only those differ
+    const chiefOnly = ["create_bot", "list_team_setup", "list_team_library", "propose_team_setup", "propose_bot_deletion", "manage_room", "retry_thread"];
+    const everyTurn = (await rpc("tools/list")).result.tools.filter((tool: any) => !chiefOnly.includes(tool.name) && tool.name !== "select_computer");
     const names = list.result.tools.map((tool: any) => tool.name);
     expect(names).toEqual(everyTurn.map((tool: any) => tool.name));
     const teamwork = ["list_room_targets", "coordinate_bots", "assignment_status", "list_bots", "list_rooms", "list_threads", "close_thread", "start_thread", "post_to_room"];
@@ -2150,7 +2455,6 @@ describe("with computer sharing off and no Chief of Staff (the defaults)", () =>
         OMB_BOT_ID: "bot-asker",
         OMB_THREAD_ID: "thread-asker-routine",
         OMB_COMMS_TOKEN: TOKEN,
-        OMB_TURN_DEPTH: "0",
         OMB_SKILL_AUTHORING_ENABLED: "1",
         // deliberately no OMB_SHARED_COMPUTERS_ENABLED or OMB_CHIEF_OF_STAFF
       },
@@ -2195,14 +2499,14 @@ describe("with computer sharing off and no Chief of Staff (the defaults)", () =>
   it("shows a bot that is not a Chief none of the Chief-only tools or parameters", async () => {
     type ListedTool = { name: string; description: string; inputSchema: { properties: Record<string, unknown> } };
     const tools = new Map(((await gatedRpc("tools/list")).result.tools as ListedTool[]).map((tool) => [tool.name, tool]));
-    for (const name of ["create_bot", "list_team_setup", "propose_team_setup", "propose_bot_deletion", "create_room", "manage_room", "retry_thread"]) {
+    for (const name of ["create_bot", "list_team_setup", "propose_team_setup", "propose_bot_deletion", "manage_room", "retry_thread"]) {
       expect(tools.has(name), name).toBe(false);
     }
     for (const name of ["propose_profile", "propose_model"]) {
       expect(tools.get(name)!.inputSchema.properties).not.toHaveProperty("for_bot_id");
       expect(tools.get(name)!.description).not.toContain("for_bot_id");
     }
-    expect(tools.get("manage_trigger")!.inputSchema.properties).toHaveProperty("for_bot_id");
+    expect(tools.get("trigger")!.inputSchema.properties).toHaveProperty("for_bot_id");
   });
 
   it("refuses a Chief-only tool called by name without reaching the harness", async () => {
@@ -2240,11 +2544,13 @@ describe("coordinate_bots arguments", () => {
     });
     await callTool("coordinate_bots", { bot_ids: ["bot-helper"], message: "notice", reply: "none", doneWhen: "  ", reason: " " });
     expect(lastCoordinateBody).toEqual({ botIds: ["bot-helper"], message: "notice", reply: "none" });
+    await callTool("coordinate_bots", { bot_ids: ["bot-helper"], message: "add a chart", thread: "8d3a9fd7-f6bb-4e7b-9e36-153c6e520728" });
+    expect(lastCoordinateBody).toEqual({ botIds: ["bot-helper"], message: "add a chart", thread: "8d3a9fd7-f6bb-4e7b-9e36-153c6e520728" });
   });
 
   it("refuses a thread, reply or consult value outside the contract before contacting the server", async () => {
     for (const args of [
-      { bot_ids: ["bot-helper"], message: "m", thread: "fresh" },
+      { bot_ids: ["bot-helper"], message: "m", thread: "a fresh one" },
       { bot_ids: ["bot-helper"], message: "m", reply: "poll" },
       { bot_ids: ["bot-helper"], message: "m", consult: "yes" },
       { bot_ids: ["bot-helper"], message: "m", done_when: ["x"] },
@@ -2252,7 +2558,7 @@ describe("coordinate_bots arguments", () => {
       lastCoordinateBody = null;
       const res = await callTool("coordinate_bots", args);
       expect(res.result.isError, JSON.stringify(args)).toBe(true);
-      expect(res.result.content[0].text).toContain('thread ("standing" or "new"), reply ("resume" or "none"), consult (true or false), in_my_folder (true or false) and done_when are optional');
+      expect(res.result.content[0].text).toContain('thread ("standing", "new" or the id of a thread you opened on that teammate), reply ("resume" or "none"), consult (true or false), in_my_folder (true or false), done_when, answers and files (an array of at most 5 file paths) are optional');
       expect(lastCoordinateBody).toBeNull();
     }
   });
@@ -2278,7 +2584,7 @@ describe("coordinate_bots arguments", () => {
     });
     expect(res.result.isError).toBe(true);
     const text = res.result.content[0].text;
-    for (const field of ["bot_ids", "message", "group_id", "reason", "rework", "thread", "reply", "consult", "in_my_folder", "done_when"]) {
+    for (const field of ["bot_ids", "message", "group_id", "reason", "rework", "thread", "reply", "consult", "in_my_folder", "done_when", "answers", "files"]) {
       expect(text).toContain(field);
     }
     expect(text).toContain("botIds");
@@ -2300,7 +2606,7 @@ describe("tool bridge", () => {
     const proxy = spawn(process.execPath, [PROXY], {
       env: {
         ...childEnv(), TZ: "Asia/Kolkata", OMB_HARNESS_URL: `http://127.0.0.1:${stubPort}`, OMB_BOT_ID: "bot-asker",
-        OMB_THREAD_ID: "thread-asker-routine", OMB_COMMS_TOKEN: TOKEN, OMB_TURN_DEPTH: "0", ...env,
+        OMB_THREAD_ID: "thread-asker-routine", OMB_COMMS_TOKEN: TOKEN, ...env,
       },
       stdio: ["pipe", "pipe", "inherit"],
     });
@@ -2329,9 +2635,9 @@ describe("tool bridge", () => {
   }
 
   /** The main child's switches: a Chief with skills and shared computers. */
-  const CHIEF = { OMB_SKILL_AUTHORING_ENABLED: "1", OMB_SHARED_COMPUTERS_ENABLED: "1", OMB_CHIEF_OF_STAFF: "1" };
-  const CHIEF_ONLY = ["create_bot", "list_team_setup", "propose_team_setup", "propose_bot_deletion", "create_room", "manage_room", "retry_thread"];
-  const HOT = ["tool_result_read", "list_room_targets", "coordinate_bots", "list_bots", "list_rooms", "select_computer", "attach_file", "publish_page", "post_to_room", "request_credential", "request_sign_in", "fill_login", "memory_update"];
+  const CHIEF = { OMB_SKILL_AUTHORING_ENABLED: "1", OMB_SHARED_COMPUTERS_ENABLED: "1", OMB_CHIEF_OF_STAFF: "1", OMB_COMPUTER_SELECTION: "1" };
+  const CHIEF_ONLY = ["create_bot", "list_team_setup", "propose_team_setup", "propose_bot_deletion", "manage_room", "retry_thread"];
+  const HOT = ["tool_result_read", "list_room_targets", "coordinate_bots", "list_bots", "list_rooms", "select_computer", "attach_file", "publish_page", "post_to_room", "post_to_thread", "request_credential", "request_sign_in", "fill_login", "message_person", "share", "memory_update", "skill_manage"];
   let chief: Rpc;
   let plain: Rpc;
   let off: Rpc;
@@ -2350,8 +2656,8 @@ describe("tool bridge", () => {
 
   beforeAll(async () => {
     chief = startProxy({ ...CHIEF, OMB_AGENTS_TOOL_BRIDGE: "1" });
-    // not a Chief, nothing optional: the defaults, bridged
-    plain = startProxy({ OMB_AGENTS_TOOL_BRIDGE: "1" });
+    // not a Chief, nothing optional, a person's own request: bridged
+    plain = startProxy({ OMB_COMPUTER_SELECTION: "1", OMB_AGENTS_TOOL_BRIDGE: "1" });
     off = startProxy({ ...CHIEF, OMB_AGENTS_TOOL_BRIDGE: "0" });
     for (const proxy of [chief, plain, off]) {
       expect((await proxy("initialize", { protocolVersion: "2024-11-05" })).result.serverInfo.name).toBe("openmausbot-agents");
@@ -2375,9 +2681,11 @@ describe("tool bridge", () => {
     const unbridged = new Map((await listed(rpc)).map((tool) => [tool.name, tool]));
     for (const proxy of [chief, plain]) {
       const tools = await listed(proxy);
-      expect(tools.map((tool) => tool.name)).toEqual([...HOT, "find_tool", "use_tool"]);
+      // skill_manage only where skill authoring is on, as the Chief's is here
+      const hot = HOT.filter((tool) => proxy === chief || tool !== "skill_manage");
+      expect(tools.map((tool) => tool.name)).toEqual([...hot, "find_tool", "use_tool"]);
       // unchanged schemas: each hot tool is what the unbridged turn lists
-      for (const tool of tools.slice(0, HOT.length)) expect(JSON.stringify(tool), tool.name).toBe(JSON.stringify(unbridged.get(tool.name)));
+      for (const tool of tools.slice(0, hot.length)) expect(JSON.stringify(tool), tool.name).toBe(JSON.stringify(unbridged.get(tool.name)));
     }
     // A role changes only what sits behind use_tool, and what find_tool says exists.
     const describes = async (proxy: Rpc) => (await listed(proxy)).find((tool) => tool.name === "find_tool").description as string;
@@ -2385,11 +2693,11 @@ describe("tool bridge", () => {
       expect(await describes(chief), name).toContain(name);
       expect(await describes(plain), name).not.toContain(name);
     }
-    expect(await describes(chief)).toContain("create_trigger");
-    expect(await describes(plain)).toContain("create_trigger");
+    expect(await describes(chief)).toContain("trigger");
+    expect(await describes(plain)).toContain("trigger_info");
     // find_tool is a read and carries the marks the catalog's reads do; use_tool claims nothing
     const [findTool, useTool] = (await listed(chief)).slice(-2);
-    expect(findTool.annotations).toEqual(unbridged.get("list_triggers").annotations);
+    expect(findTool.annotations).toEqual(unbridged.get("trigger_info").annotations);
     expect(findTool.annotations).toMatchObject({ readOnlyHint: true });
     expect(useTool.annotations).toBeUndefined();
   });
@@ -2413,7 +2721,7 @@ describe("tool bridge", () => {
     const unbridged = new Map((await listed(rpc)).map((tool) => [tool.name, tool]));
     const matches = matchesOf(await find(chief, "schedule a recurring task every morning"));
     expect(matches.length).toBeLessThanOrEqual(3);
-    const { name, description, inputSchema } = unbridged.get("create_trigger");
+    const { name, description, inputSchema } = unbridged.get("trigger");
     expect(matches[0]).toEqual({ name, description, inputSchema });
     expect(matchesOf(await find(chief, "create a new specialist bot"))[0]!.name).toBe("create_bot");
     // a search that could not be made is a failed call, told how to search
@@ -2434,7 +2742,7 @@ describe("tool bridge", () => {
   it("use_tool runs a hidden tool end to end, with the request and the result a direct call gives", async () => {
     const routine = { when: "schedule", name: "Morning brief", instructions: "Summarize today's priorities.", schedule: { type: "weekly", time: "09:00", weekdays: ["monday", "friday"] }, timeout_minutes: 15 };
     // found first, as a bot would, from how a person would ask
-    expect(matchesOf(await find(chief, "schedule a recurring task every morning"))[0]!.name).toBe("create_trigger");
+    expect(matchesOf(await find(chief, "schedule a recurring task every morning"))[0]!.name).toBe("trigger");
     lastRoutineRequestBody = null;
     const direct = await callTool("create_trigger", routine);
     const directBody = lastRoutineRequestBody;

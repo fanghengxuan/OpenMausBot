@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentCall } from "./call";
+import { publishLiveFrame } from "./live-events";
 import {
   applyCaption, checkLiveSignIn, configureLiveMedia, dismissStartPrompt, endNotice, handleLiveCallKey, hangUpLiveCall, isLiveCallRunning, liveCallShortcut,
   liveMedia, onLiveStreamConnected, onServerCall, resetLiveMedia, setLiveMuted, startLiveCall, subscribeLiveMedia, takeLiveCallAction,
@@ -85,6 +86,24 @@ describe("live call media", () => {
     expect(currentCall()).toBe("b1");
     onServerCall({ ...call, status: "live" });
     expect(liveMedia().phase).toBe("live");
+    publishLiveFrame({ kind: "live.codex.progress", callId: call.callId, text: "Progress from another service" });
+    expect(peer.channel.sent).toEqual([]);
+  });
+
+  it("appends progress quietly to the current Codex call", async () => {
+    const frame = { kind: "live.codex.progress", callId: call.callId, text: "Checking the result" } as const;
+    await startLiveCall({ botId: "b1", threadId: "t1", provider: "codex" });
+    publishLiveFrame(frame);
+    onServerCall({ ...call, status: "live" });
+    publishLiveFrame({ ...frame, callId: "different-call" });
+    expect(peer.channel.sent).toEqual([]);
+    publishLiveFrame(frame);
+    expect(peer.channel.sent.map((message) => JSON.parse(message))).toEqual([{
+      type: "session.context.append", channel: "commentary", content: [{ type: "input_text", text: frame.text }],
+    }]);
+    resetLiveMedia();
+    publishLiveFrame(frame);
+    expect(peer.channel.sent).toHaveLength(1);
   });
 
   it.each([
@@ -108,6 +127,15 @@ describe("live call media", () => {
     request.mockRejectedValueOnce(new ApiError("Live calls use your own OpenAI key. Add it in Settings → API keys.", 409, { needsKey: true }));
     await startLiveCall({ botId: "b1", threadId: "t1" });
     expect(liveMedia()).toMatchObject({ phase: "idle", needsKey: true });
+    expect(track.stopped).toBe(true);
+    expect(currentCall()).toBeNull();
+  });
+
+  it("shows a refusal as the server words it, releases the microphone and offers no retry", async () => {
+    const sentence = "Live calls here go through Azure OpenAI, so only an admin or the owner of this server can start one. Ask an admin if you need a call.";
+    request.mockRejectedValueOnce(new ApiError(sentence, 403, { error: sentence }));
+    await startLiveCall({ botId: "b1", threadId: "t1" });
+    expect(liveMedia()).toMatchObject({ phase: "failed", notice: sentence, needsKey: false, action: null });
     expect(track.stopped).toBe(true);
     expect(currentCall()).toBeNull();
   });
@@ -438,7 +466,7 @@ describe("live call media", () => {
     await startLiveCall({ botId: "b1", threadId: "t1" });
     expect(liveMedia()).toMatchObject({
       phase: "failed",
-      notice: "Live calls need a microphone, and this window can't use one. Open OpenMausBot at a secure https address to make the call.",
+      notice: "Live calls need a microphone, and this window can't use one. Open MausBot at a secure https address to make the call.",
       action: null,
     });
     expect(currentCall()).toBeNull();
@@ -757,7 +785,7 @@ describe("a blocked microphone", () => {
       pageMicrophone,
     });
     await startLiveCall({ botId: "b1", threadId: "t1" });
-    expect(liveMedia()).toMatchObject({ phase: "failed", notice: "Live calls need a microphone, and this window can't use one. Open OpenMausBot at a secure https address to make the call.", action: null });
+    expect(liveMedia()).toMatchObject({ phase: "failed", notice: "Live calls need a microphone, and this window can't use one. Open MausBot at a secure https address to make the call.", action: null });
     expect(liveMedia().notice).not.toMatch(/browser/i);
     expect(pageMicrophone).not.toHaveBeenCalled();
   });

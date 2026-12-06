@@ -1,10 +1,10 @@
 // These tests inject the CLI runner, so they never read or change the developer's real credentials.
 import { describe, expect, it } from "vitest";
 
-import { claudeSignedIn } from "./claude-auth-status.ts";
+import { claudeAuthStatus, claudeSignedIn } from "./claude-auth-status.ts";
 import { claudeAuthFailure } from "./claude-auth-recovery.ts";
-import { claudeResultError, claudeVersionTooOld } from "./claude.ts";
-import { claudeApiErrorMessage, claudeEngineReset, claudeLimitMessage, claudeLimitRefusal, claudeUsageLimit } from "./claude-limits.ts";
+import { claudeResultError } from "./claude.ts";
+import { claudeApiErrorMessage, claudeEngineReset, claudeLimitFacts, claudeLimitError, claudeLimitMessage, claudeLimitRefusal, claudeUsageLimit, claudeVersionTooOld } from "./claude-limits.ts";
 import { classifyError } from "./retry.ts";
 
 describe("claudeSignedIn", () => {
@@ -27,16 +27,16 @@ describe("claudeSignedIn", () => {
     expect(await claudeSignedIn("claude", {}, run)).toBe(false);
   });
 
-  it("fails closed when the command has no valid status", async () => {
-    const failed = ((_cli, _args, _options, callback) => {
-      callback(new Error("auth status unavailable"), "");
-    }) satisfies typeof import("../procs.ts").execCli;
-    const malformed = ((_cli, _args, _options, callback) => {
-      callback(null, "not json");
+  it("leaves sign-in unknown, not signed out, when the command gives no readable status", async () => {
+    const answering = (error: Error | null, stdout: string) => ((_cli, _args, _options, callback) => {
+      callback(error, stdout);
     }) satisfies typeof import("../procs.ts").execCli;
 
-    expect(await claudeSignedIn("claude", {}, failed)).toBe(false);
-    expect(await claudeSignedIn("claude", {}, malformed)).toBe(false);
+    for (const [error, stdout] of [[new Error("auth status unavailable"), ""], [null, "not json"], [null, "null"], [null, "{}"], [null, '{"loggedIn":"yes"}']] as const) {
+      expect(await claudeAuthStatus("claude", {}, answering(error, stdout)), stdout).toEqual({});
+      expect(await claudeSignedIn("claude", {}, answering(error, stdout)), stdout).toBe(false);
+    }
+    expect(await claudeAuthStatus("claude", {}, answering(new Error("exit code 1"), '{"loggedIn":false}'))).toEqual({ authenticated: false });
   });
 });
 
@@ -51,6 +51,14 @@ describe("claudeAuthFailure", () => {
   it("still catches a flagged frame that does not name the reason", () => {
     expect(claudeAuthFailure({ is_api_error_message: true }, LOGIN_TEXT)).toBe(true);
     expect(claudeAuthFailure({ error: "api_error" }, "401 unauthorized")).toBe(true);
+  });
+
+  it("reads an expired OAuth session in a CLI-marked frame, and a model's prose about one as prose", () => {
+    expect(claudeAuthFailure({ is_api_error_message: true }, "OAuth session expired. Please sign in again.")).toBe(true);
+    expect(claudeAuthFailure({ error: "api_error" }, "Your OAuth token has expired")).toBe(true);
+    expect(claudeAuthFailure({ error: "api_error" }, "OAuth token is not expired; the API request failed")).toBe(false);
+    expect(claudeAuthFailure({ error: "api_error", is_api_error_message: true }, "The session could not be extended")).toBe(false);
+    expect(claudeAuthFailure({}, "The OAuth session expired on the demo site.")).toBe(false);
   });
 
   it("leaves a model's own words alone", () => {
@@ -109,6 +117,14 @@ describe("Claude usage limits", () => {
     expect(claudeEngineReset(null)).toBeUndefined();
   });
 
+  it("names what a limit refuses for the runtime error: the model's credits, its own window with that reset, or the account", () => {
+    expect(claudeLimitFacts(claudeLimitRefusal(OUT_OF_CREDITS)), "no countdown to the billing period's end").toEqual({ limit: "credits" });
+    expect(claudeLimitFacts(claudeLimitRefusal({ ...WEEKLY, rateLimitType: "seven_day_opus" }))).toEqual({ limit: "model", limitResetsAt: 1791795600_000 });
+    expect(claudeLimitFacts(claudeLimitRefusal(WEEKLY))).toEqual({ limit: "engine", limitResetsAt: 1791795600_000 });
+    expect(claudeLimitFacts(claudeLimitRefusal({ status: "rejected" }))).toEqual({ limit: "engine" });
+    expect(claudeLimitFacts(null)).toEqual({ limit: "engine" });
+  });
+
   it("says a model's credits ran out, with no countdown to the billing reset", () => {
     const message = claudeLimitMessage(claudeLimitRefusal(OUT_OF_CREDITS), undefined, BEFORE_RESET, "America/Los_Angeles");
     expect(message).toContain("runs on extra usage for your account, and those credits are used up");
@@ -122,6 +138,9 @@ describe("Claude usage limits", () => {
     expect(claudeUsageLimit({ is_api_error_message: true }, WEEKLY_TEXT)).toBe(true);
     expect(claudeUsageLimit({ is_api_error_message: true }, "You've hit your session limit \u00b7 resets 3pm")).toBe(true);
     expect(claudeUsageLimit({ is_api_error_message: true }, "You've hit your Opus limit")).toBe(true);
+    // An API key at the spend limit its owner set: HTTP 400, so the backup engines take over
+    const spendLimit = "API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"You have reached your specified API usage limits. You will regain access on 2026-12-01 at 00:00 UTC.\"}}";
+    expect(claudeUsageLimit({ error: "invalid_request", is_api_error_message: true }, spendLimit)).toBe(true);
     // 2.1.272 named the update, not the weekly limit its rate_limit_event refused
     const tooOld = "API Error: 400 Claude Code 2.1.272 does not support this model; version 2.1.280 or newer is required.";
     expect(claudeUsageLimit({ error: "invalid_request", is_api_error_message: true }, tooOld, true)).toBe(true);
@@ -195,5 +214,19 @@ describe("claudeApiErrorMessage", () => {
   it("keeps Claude's own words for a cause it does not name", () => {
     const text = "There's an issue with the selected model (claude-fixture). It may not exist or you may not have access to it.";
     expect(claudeApiErrorMessage({ error: "model_not_found" }, `${text} `)).toBe(text);
+  });
+});
+
+describe("a Claude limit's catalog key", () => {
+  it("names the window and what to do meanwhile as parts, and the reset as a moment in its zone", () => {
+    const at = { window: "five_hour", resetsAt: 1791795600 } as const;
+    expect(claudeLimitError(at, undefined, 0, "UTC")).toEqual({
+      message: claudeLimitMessage(at, undefined, 0, "UTC"),
+      text: { key: "chat.notice.claudeLimitResets", params: { limit: "chat.notice.part.fiveHourLimit", meanwhile: "chat.notice.part.switchAccount", resetsAt: 1791795600_000, timeZone: "UTC", resets: expect.stringMatching(/ \(UTC\)$/) } },
+    });
+    expect(claudeLimitError({ window: "seven_day_opus" } as never, "Weekly limit reached.", 0, "UTC").text)
+      .toEqual({ key: "chat.notice.claudeLimitSaid", params: { limit: "chat.notice.part.weeklyOpusLimit", meanwhile: "chat.notice.part.chooseModel", said: "Weekly limit reached" } });
+    expect(claudeLimitError({ credits: true } as never, undefined, 0, "UTC").text).toEqual({ key: "chat.notice.claudeExtraUsage" });
+    expect(claudeLimitError(at, undefined, 0, "Not/AZone").text).toBeUndefined();
   });
 });

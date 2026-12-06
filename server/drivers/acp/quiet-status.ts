@@ -1,12 +1,17 @@
+import type { ServerTextParams } from "../../../shared/server-text.ts";
+import { chatNotice, type ChatNoticeKey } from "../../chat-notices.ts";
+import { RuntimeNoticeError } from "../runtime-notice-error.ts";
 // What a quiet ACP agent is doing. ACP has no "still working" message, and agents go silent for minutes
 // (Qwen Code 0.24 while it waits out a rate limit, retries, or runs a slow call), so a quiet turn is
 // probed from the agent's debug log and its process tree's connections and CPU.
 
 import { execFile } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync } from "node:fs";
 import { join } from "node:path";
 
 import { redactSecretsInText } from "../../redact.ts";
+// The usage-limit wait (OMB_ACP_LIMIT_QUIET_MS) lives with the failure words, so reading a failure loads no ACP driver.
+import { limitQuietMs, usageLimitWait } from "../engine-errors.ts";
 
 // Prompt silence guard (0 disables). Healthy agents go quiet for minutes: Qwen Code 0.24 sends
 // nothing while it compresses history, backs off a rate limit (60 s up to 5 min per wait) or runs
@@ -37,7 +42,7 @@ export type LogSignal =
   | { kind: "retry"; status: number | null; delayMs: number | null; attempt: number | null }
   | { kind: "compressing" }
   | { kind: "context"; tokens: number; threshold: number }
-  | { kind: "provider-error"; message: string };
+  | { kind: "provider-error"; message: string; model?: string };
 
 export type QuietState =
   | { kind: "retrying"; status: number | null; delayMs: number | null; attempt: number | null }
@@ -82,17 +87,23 @@ export function parseQwenLogLine(line: string): LogSignal | null {
 }
 
 /** OpenCode 1.18's shared log, one logfmt row per failed model call of any session or process, like
- *  `level=ERROR … message="stream error" … session.id=ses_… small=false … error.error="AI_APICallError: Rate limit exceeded."`.
- *  `small=true` is the session's title request, not the turn. */
+ *  `level=ERROR … message="stream error" … providerID=opencode-go modelID=kimi-k3 session.id=ses_… small=false … error.error="AI_APICallError: Rate limit exceeded."`.
+ *  `small=true` is the session's title request, not the turn. `model` names the provider and model that failed, which
+ *  the refusal text itself may not. */
 export function parseOpenCodeLogLine(line: string, sessionId: string): LogSignal | null {
   const fields = line.split(" ");
   if (!fields.includes("level=ERROR") || !fields.includes(`session.id=${sessionId}`) || fields.includes("small=true")) return null;
   const error = /\berror\.error="((?:[^"\\]|\\.)*)"/.exec(line)?.[1];
-  return error ? { kind: "provider-error", message: redactSecretsInText(error.replace(/^AI_APICallError:\s*/, "")).slice(0, 200) } : null;
+  if (!error) return null;
+  const provider = /\bproviderID=(\S+)/.exec(line)?.[1];
+  const modelId = /\bmodelID=(\S+)/.exec(line)?.[1];
+  const model = provider && modelId ? `${provider}/${modelId}` : undefined;
+  return { kind: "provider-error", message: redactSecretsInText(error.replace(/^AI_APICallError:\s*/, "")).slice(0, 200), ...(model ? { model } : {}) };
 }
 
 export class LogTail {
   private offset: number | null = null;
+  private identity: string | null = null;
   private partial = "";
   private readonly path: string;
   private readonly maxBytes: number;
@@ -110,7 +121,11 @@ export class LogTail {
       return [];
     }
     try {
-      const size = fstatSync(fd).size;
+      const stat = fstatSync(fd);
+      const size = stat.size;
+      const identity = `${stat.dev}:${stat.ino}`;
+      if (this.identity !== null && this.identity !== identity) { this.offset = 0; this.partial = ""; }
+      this.identity = identity;
       if (this.offset === null) {
         this.offset = size;
         return [];
@@ -238,11 +253,115 @@ async function sampleWindows(root: number, since?: number): Promise<ProcessSampl
   };
 }
 
+/** What Linux's /proc says, read through these (a test passes a fake tree). */
+export interface ProcReader {
+  read(path: string): string;
+  list(path: string): string[];
+  link(path: string): string;
+}
+
+const realProc: ProcReader = { read: (path) => readFileSync(path, "utf8"), list: (path) => readdirSync(path), link: (path) => readlinkSync(path) };
+
+/** Clock ticks per second in /proc/<pid>/stat: USER_HZ, 100 on every Linux this runs on. */
+const PROC_TICKS = 100;
+
+/** Linux from /proc alone, so an image without procps or lsof (a Cloud home's) still says what a quiet engine does, as
+ * ps and lsof do elsewhere: CPU is the tree's utime and stime; connections are its established TCP sockets, read in each
+ * network namespace the tree lives in (a boxed engine has its own). */
+export function sampleLinuxProc(root: number, since?: number, proc: ProcReader = realProc): ProcessSample {
+  const unknown = { cpuMs: null, connections: null };
+  let names: string[];
+  try { names = proc.list("/proc"); } catch { return unknown; }
+  let bootMs = 0;
+  try { bootMs = Number(/^btime (\d+)$/m.exec(proc.read("/proc/stat"))?.[1] ?? 0) * 1000; } catch {}
+  const rows: Array<{ pid: number; ppid: number; cpuMs: number; startedAt: number | null }> = [];
+  for (const name of names) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat: string;
+    try { stat = proc.read(`/proc/${name}/stat`); } catch { continue; }
+    // pid (comm) state ppid …: comm may hold spaces and parentheses; utime, stime and starttime are fields 14, 15 and 22.
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ticks = (Number(fields[11]) || 0) + (Number(fields[12]) || 0), started = Number(fields[19]);
+    rows.push({ pid: Number(name), ppid: Number(fields[1]), cpuMs: ticks * (1000 / PROC_TICKS), startedAt: bootMs && Number.isFinite(started) ? bootMs + started * (1000 / PROC_TICKS) : null });
+  }
+  if (!rows.some((row) => row.pid === root)) return unknown;
+  const pids = since === undefined ? treePids(rows, root) : startedSince(rows, root, since);
+  if (!pids.length) return unknown;
+  const cpuMs = rows.filter((row) => pids.includes(row.pid)).reduce((sum, row) => sum + row.cpuMs, 0);
+  const sockets = new Set<string>();
+  const namespaces = new Map<string, number>();
+  for (const pid of pids) {
+    try { const ns = proc.link(`/proc/${pid}/ns/net`); if (!namespaces.has(ns)) namespaces.set(ns, pid); } catch {}
+    let fds: string[];
+    try { fds = proc.list(`/proc/${pid}/fd`); } catch { continue; }
+    for (const fd of fds) {
+      try { const inode = /^socket:\[(\d+)\]$/.exec(proc.link(`/proc/${pid}/fd/${fd}`))?.[1]; if (inode) sockets.add(inode); } catch {}
+    }
+  }
+  let connections = 0, readable = false;
+  for (const pid of namespaces.size ? namespaces.values() : [root]) {
+    for (const table of ["tcp", "tcp6"]) {
+      let text: string;
+      try { text = proc.read(`/proc/${pid}/net/${table}`); readable = true; } catch { continue; }
+      for (const line of text.split("\n").slice(1)) {
+        // sl local_address rem_address st … inode: st 01 is ESTABLISHED; addresses are hex, the port after the colon.
+        const cols = line.trim().split(/\s+/);
+        if (cols.length >= 10 && cols[3] === "01" && sockets.has(cols[9]!)) connections += 1;
+      }
+    }
+  }
+  return { cpuMs, connections: readable ? connections : null };
+}
+
 /** A missing tool or a refused query reads as null (unknown), never as idle. With `since`, only the processes the tree
  * started from then on count, without the root: what one tool call is running, not the engine or its tool servers. */
 export function sampleProcessTree(pid: number, since?: number): Promise<ProcessSample> {
+  if (process.platform === "linux") {
+    try { return Promise.resolve(sampleLinuxProc(pid, since)); } catch { return Promise.resolve({ cpuMs: null, connections: null }); }
+  }
   return (process.platform === "win32" ? sampleWindows(pid, since) : samplePosix(pid, since))
     .catch(() => ({ cpuMs: null, connections: null }));
+}
+
+/** A model request that failed on a usage or rate limit: an engine that then goes quiet is waiting that limit out
+ * (OpenCode 1.18 sleeps for the provider's whole retry-after, uncapped, five times over). */
+export const LIMIT_WORDS = /\b429\b|rate.?limit|too many requests|usage limit|quota|GoUsageLimitError|FreeUsageLimitError|insufficient_quota|credits? (?:exhausted|used up)|out of credits/i;
+
+/** No open request, no CPU and nothing logged, this long: the engine is stuck, and the turn is stopped
+ * (OMB_ACP_NO_SIGNS_STOP_MS overrides). */
+export const DEFAULT_NO_SIGNS_STOP_MS = 5 * 60_000;
+export const noSignsStopMs = (): number => knob("OMB_ACP_NO_SIGNS_STOP_MS", DEFAULT_NO_SIGNS_STOP_MS);
+
+/** Whether this quiet state is an engine waiting out a usage or rate limit. */
+export function waitingOutLimit(signal: LogSignal | null): boolean {
+  if (!signal) return false;
+  if (signal.kind === "provider-error") return LIMIT_WORDS.test(signal.message);
+  return signal.kind === "retry" && usageLimitWait(signal.status, signal.delayMs);
+}
+
+/** A quiet turn after it is classified: no sign of life reads as "between requests" until `stuckAfterMs`, and the turn
+ * ends, with the error its prompt fails with, when the engine is waiting out a usage limit `limitQuietMs()` after the
+ * request that failed on it, or has shown no sign of life for `noSignsStopMs()`. */
+export function quietVerdict(input: {
+  next: QuietState; logged: { signal: LogSignal; at: number } | null; noSignsSince: number | null; now: number; quietMs: number; name: string; stuckAfterMs: number;
+}): { next: QuietState; noSignsSince: number | null; stop: Error | null } {
+  let next = input.next, noSignsSince = input.noSignsSince;
+  if (next.kind === "no-signs") {
+    noSignsSince ??= input.now;
+    if (input.now - noSignsSince < input.stuckAfterMs) next = { kind: "between-requests" };
+  } else {
+    noSignsSince = null;
+  }
+  const limited = input.logged && waitingOutLimit(input.logged.signal) && input.now - input.logged.at >= limitQuietMs() ? input.logged.signal : null;
+  if (limited) {
+    const said = limited.kind === "provider-error" ? ` (“${limited.message}”)` : "";
+    return { next, noSignsSince, stop: Object.assign(new RuntimeNoticeError(`${input.name} reached a usage limit${said} and is waiting it out without replying, so this turn was stopped.`, "chat.notice.acpQuietUsageLimit", { name: input.name, said }),
+      { acpUsageLimit: true, ...(limited.kind === "provider-error" && limited.model ? { acpUsageLimitModel: limited.model } : {}) }) };
+  }
+  if (noSignsSince !== null && input.now - noSignsSince >= noSignsStopMs()) {
+    return { next, noSignsSince, stop: Object.assign(new RuntimeNoticeError(`${input.name} sent nothing for ${formatQuietLimit(input.quietMs)} with no tool running, no open request to its model and no CPU use, so the turn was stopped as stuck. Send the message again to retry.`, "chat.notice.acpQuietStuck", { name: input.name, quiet: formatQuietLimit(input.quietMs) }), { acpPromptStall: true }) };
+  }
+  return { next, noSignsSince, stop: null };
 }
 
 const BUSY_CPU_MS_PER_MIN = 3_000;
@@ -278,7 +397,20 @@ const minutes = (ms: number): string => {
   return `${Math.round(ms / 60_000)} min`;
 };
 
-export function describeQuiet(name: string, state: QuietState, quietMs: number, stopAfterMs: number): string {
+/** What an open connection says about a quiet agent: a request to its model, or nothing certain (an agent whose own
+ * timers and background commands hold connections too, as Antigravity's do). */
+export type QuietConnection = "model" | "unknown";
+
+/** What an ACP engine adds so a quiet turn of it reads right. */
+export interface QuietHints {
+  /** Sent as the last text block of every session/prompt: guidance only this engine needs. */
+  promptNote?: string;
+  /** What an open connection of a quiet agent means; "unknown" for an agent whose own timers hold connections. */
+  quietConnection?: QuietConnection;
+}
+
+/** One sentence for the notice row: what a quiet turn is doing, and what ends it. */
+export function describeQuiet(name: string, state: QuietState, quietMs: number, stopAfterMs: number, connection: QuietConnection = "model"): string {
   const quiet = minutes(quietMs);
   switch (state.kind) {
     case "retrying": {
@@ -294,10 +426,17 @@ export function describeQuiet(name: string, state: QuietState, quietMs: number, 
       return `${name}'s model request failed: "${state.message}" ${name} may retry or stop; no reply for ${quiet} so far.`;
     case "compressing":
       return `${name} is compressing its conversation history to make room. This can take a few minutes; it is still working.`;
-    case "waiting-model":
-      return state.nearFullContext
-        ? `${name} is waiting on its model: no reply for ${quiet}, but its request is still open. Its history is nearly full, so it may be compressing it.`
-        : `${name} is waiting on its model: no reply for ${quiet}, but its request is still open. Slow models and rate limits look like this.`;
+    case "waiting-model": {
+      if (state.nearFullContext) {
+        return `${name} is waiting on its model: no reply for ${quiet}, but its request is still open. Its history is nearly full, so it may be compressing it.`;
+      }
+      if (connection === "unknown") {
+        const words = openConnectionNotice(name, quietMs, stopAfterMs);
+        return chatNotice(words.key, words.params);
+      }
+      const ownStop = stopAfterMs > 0 ? `; with no tool or question active, the turn may stop after ${formatQuietLimit(stopAfterMs)} of silence` : "";
+      return `${name} is waiting on its model: no reply for ${quiet}, but its request is still open. Its model provider may be slow or busy${ownStop}.`;
+    }
     case "busy":
       return `${name} is busy on this computer but has sent nothing for ${quiet}.`;
     case "between-requests":
@@ -311,7 +450,8 @@ export function describeQuiet(name: string, state: QuietState, quietMs: number, 
   }
 }
 
-export function lastSeenPhrase(state: QuietState): string {
+export function lastSeenPhrase(state: QuietState, connection: QuietConnection = "model"): string {
+  if (state.kind === "waiting-model" && connection === "unknown") return "a connection open, maybe its model, a timer or a background command";
   switch (state.kind) {
     case "retrying": return "retrying a failed model request";
     case "compressing": return "compressing its history";
@@ -322,4 +462,15 @@ export function lastSeenPhrase(state: QuietState): string {
     case "no-signs": return "no open request and no CPU use";
     case "unknown": return "no readable process state";
   }
+}
+
+function openConnectionNotice(name: string, quietMs: number, stopAfterMs: number): { key: ChatNoticeKey; params: ServerTextParams } {
+  return stopAfterMs > 0
+    ? { key: "chat.notice.acpQuietConnectionOpenStop" as const, params: { name, quiet: minutes(quietMs), stop: formatQuietLimit(stopAfterMs) } }
+    : { key: "chat.notice.acpQuietConnectionOpen" as const, params: { name, quiet: minutes(quietMs) } };
+}
+
+export function quietNoticeText(name: string, state: QuietState, quietMs: number, stopAfterMs = 0, connection: QuietConnection = "model") {
+  if (state.kind === "waiting-model" && !state.nearFullContext && connection === "unknown") return openConnectionNotice(name, quietMs, stopAfterMs);
+  return state.kind === "provider-error" ? { key: "chat.notice.acpModelRequestFailed" as const, params: { name, message: state.message, quiet: minutes(quietMs) } } : undefined;
 }

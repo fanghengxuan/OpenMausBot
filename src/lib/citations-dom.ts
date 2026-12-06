@@ -1,4 +1,5 @@
 import { createCitationTextSelector, findCitationText, type CitationAttachment } from "./citations";
+import { scrollToCenter } from "./scroll-within";
 
 type TextChunk = { node: Text; start: number; end: number };
 const EXCLUDED_SELECTOR = "button, input, textarea, select, [role=button], [contenteditable], [hidden], [aria-hidden=true], script, style, template, noscript, svg";
@@ -122,7 +123,7 @@ export async function highlightCitationSource(citation: CitationAttachment): Pro
     const source = findCitationSource(document, citation);
     const range = source ? resolveCitationRange(source, citation) : null;
     if (source && range) {
-      source.scrollIntoView({ block: "center", behavior: "smooth" });
+      scrollToCenter(source, "smooth");
       const highlights = (CSS as unknown as { highlights?: { set(name: string, value: unknown): void; delete(name: string): void } }).highlights;
       const HighlightConstructor = (globalThis as unknown as { Highlight?: new (range: Range) => unknown }).Highlight;
       window.clearTimeout(highlightCleanup);
@@ -156,4 +157,17 @@ export function citationTabShortcut() {
       return true;
     },
   };
+}
+
+type CitationShortcutEvent = Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "isComposing" | "defaultPrevented">;
+
+/** Cmd+L on Mac, Ctrl+L elsewhere: opens the cite card for the selected chat text. */
+export function isCitationShortcut(event: CitationShortcutEvent, isMac: boolean): boolean {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return false;
+  if (isMac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) return false;
+  return event.key.toLowerCase() === "l";
+}
+
+export function citationShortcutHint(isMac: boolean): string {
+  return isMac ? "⌘L" : "Ctrl+L";
 }

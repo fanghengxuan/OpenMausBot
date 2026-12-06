@@ -121,6 +121,17 @@ describe("autoVerdict", () => {
       source: "command-allowlist",
     });
   });
+
+  it("answers a bot's plain read of its own files at every level, but never a sandbox widening or a question", () => {
+    for (const mode of ["ask", "edits", "auto", "custom"] as const) {
+      expect(autoVerdict(mode, "Bash", { ownFilesRead: true }), mode).toEqual({ approve: "approved Bash (its own files)", source: "own-files" });
+    }
+    expect(autoVerdict("ask", "Read", { ownFilesRead: true })).toEqual({ approve: "approved Read (its own files)", source: "own-files" });
+    expect(autoVerdict("ask", "Bash", { ownFilesRead: true, requiresExplicitApproval: true })).toEqual({ approve: null, source: "explicit-approval-block" });
+    expect(autoVerdict("ask", "AskUserQuestion", { ownFilesRead: true })).toEqual({ approve: null, source: "no-grant" });
+    expect(autoVerdict("full", "Read", { ownFilesRead: true }).source).toBe("full-access");
+    expect(autoVerdict("ask", "Bash", { ownFilesRead: false })).toEqual({ approve: null, source: "no-grant" });
+  });
 });
 
 describe("approvalModeForOrigin", () => {
@@ -179,7 +190,7 @@ describe("delegatedApprovalMode", () => {
   const base = { senderIsChief: true, senderMode: "full" as const, sameBot: false, recipientMode: "ask" as const, recipientDriverKind: "claudeAgent" };
   it("passes a Full-access Chief's access to the teammate it delegates to", () => {
     expect(delegatedApprovalMode(base)).toBe("full");
-    for (const recipientDriverKind of ["codex", "claudeAgent", "antigravityAgent", "cursorAgent", "grokAgent", "opencodeGo"]) {
+    for (const recipientDriverKind of ["codex", "claudeAgent", "antigravityAgent", "grokBuild", "opencodeGo"]) {
       expect(delegatedApprovalMode({ ...base, recipientDriverKind })).toBe("full");
     }
   });
@@ -206,5 +217,19 @@ describe("delegatedApprovalMode", () => {
     // Codex has no Auto-accept edits (its Ask already writes the workspace).
     expect(delegatedApprovalMode({ ...base, senderMode: "edits", recipientDriverKind: "codex" })).toBeNull();
     expect(delegatedApprovalMode({ ...base, senderMode: "auto", recipientDriverKind: "codex" })).toBe("auto");
+  });
+});
+
+describe("an MCP tool's bare name", () => {
+  // Server names routinely carry underscores (mcp__claude_ai_Gmail__send_message), so the prefix has to be
+  // read past one, or the grants below never see the tool they are meant to decide about.
+  it("is read past a server name that itself has underscores", () => {
+    expect(autoVerdict("auto", "mcp__brave__web_search").source).toBe("web-search");
+    expect(autoVerdict("auto", "mcp__brave_search__web_search").source).toBe("web-search");
+  });
+
+  it("keeps the ask-a-person guard ahead of Full access, whatever the server is called", () => {
+    expect(autoVerdict("full", "AskUserQuestion").approve).toBeNull();
+    expect(autoVerdict("full", "mcp__my_agent__ask_user").approve).toBeNull();
   });
 });

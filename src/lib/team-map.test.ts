@@ -31,6 +31,9 @@ describe("team map projection", () => {
       { key: "", name: "General" },
       { key: "General", name: "General" },
     ]);
+    setLocale("pt-br");
+    expect(buildTeamMapSections([{ id: "none", name: "Unsectioned" }])[0]!.name, "the fallback in the app language").toBe("Geral");
+    setLocale("en");
   });
 
   it("keeps one edge per pair and gives live work priority", () => {
@@ -67,6 +70,12 @@ describe("team map projection", () => {
       label: "Waiting for you",
       tone: "warning",
     });
+  });
+
+  it("puts the site a working bot is browsing into its one status line", () => {
+    expect(teamMapStatus(bots[0], "example.com")).toEqual({ label: "Browsing example.com", tone: "success", browsing: "example.com" });
+    expect(teamMapStatus({ id: "x", name: "X", busy: true, activity: "waiting-on-you" }, "example.com")).toEqual({ label: "Waiting for you", tone: "warning" });
+    expect(teamMapStatus({ id: "x", name: "X" }, "example.com")).toEqual({ label: "Ready", tone: "idle" });
   });
 });
 

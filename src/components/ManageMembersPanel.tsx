@@ -1,8 +1,12 @@
+import { groupDisplayName } from "@/lib/group-name";
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { track } from "@/lib/analytics";
-import { useStore, type Group } from "@/state/store";
+import type { Group } from "@/state/store";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { BotPickerList } from "./BotPickerList";
+import { RoomFarMembers, farMembersOf } from "./RoomFarMembers";
 import { nextMemberIds } from "@/lib/room-members";
+import { t } from "@/lib/i18n";
 
 export function ManageMembersPanel({
   group,
@@ -13,7 +17,8 @@ export function ManageMembersPanel({
   onClose: () => void;
   triggerRef: RefObject<HTMLButtonElement | null>;
 }) {
-  const { state, dispatch } = useStore();
+  const storeBots = useStoreSelector((s) => s.bots);
+  const dispatch = useStoreDispatch();
   const [picked, setPicked] = useState<Set<string>>(() => new Set(group.memberIds));
   const [saveError, setSaveError] = useState<string | null>(null);
   const openedMemberIds = useRef([...group.memberIds]);
@@ -21,8 +26,8 @@ export function ManageMembersPanel({
 
   // Archived bots stay listed while still members, or a room could keep a member you cannot remove.
   const bots = useMemo(
-    () => state.bots.filter((b) => !b.hidden || group.memberIds.includes(b.id)),
-    [state.bots, group.memberIds],
+    () => storeBots.filter((b) => !b.hidden || group.memberIds.includes(b.id)),
+    [storeBots, group.memberIds],
   );
 
   useEffect(() => {
@@ -80,7 +85,7 @@ export function ManageMembersPanel({
     const rosterChanged =
       opened.length !== group.memberIds.length || opened.some((id, index) => id !== group.memberIds[index]);
     if (rosterChanged) {
-      setSaveError("This group's members changed while the panel was open. Close it and try again.");
+      setSaveError(t("room.members.changed"));
       return;
     }
     if (changed) {
@@ -103,13 +108,14 @@ export function ManageMembersPanel({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={`Manage members of ${group.name}`}
+        aria-label={t("room.members.dialogLabel", { name: groupDisplayName(group) })}
         className="w-[340px] rounded-2xl border border-hairline/50 bg-card p-4 shadow-2xl"
       >
-        <div className="mb-1 text-[15px] font-semibold text-ink">Manage Members</div>
-        <div className="mb-3 truncate text-[13px] text-ink-secondary">{group.name}</div>
-        <BotPickerList bots={bots} picked={picked} onToggle={toggle} emptyHint="Create a bot first — groups are made of bots." />
-        {!memberIds.length && <div className="mt-2 text-[12px] text-ink-secondary">A group needs at least one bot.</div>}
+        <div className="mb-1 text-[15px] font-semibold text-ink">{t("room.members.title")}</div>
+        <div className="mb-3 truncate text-[13px] text-ink-secondary">{groupDisplayName(group)}</div>
+        <BotPickerList bots={bots} picked={picked} onToggle={toggle} emptyHint={t("room.members.emptyHint")} />
+        <RoomFarMembers members={farMembersOf(group)} picked={picked} onToggle={toggle} />
+        {!memberIds.length && <div className="mt-2 text-[12px] text-ink-secondary">{t("room.members.needOne")}</div>}
         {saveError && (
           <div role="alert" className="mt-2 text-[12px] text-danger">
             {saveError}
@@ -120,14 +126,14 @@ export function ManageMembersPanel({
             onClick={onClose}
             className="flex-1 rounded-lg bg-raised py-2 text-[14px] font-medium text-ink hover:brightness-110"
           >
-            Cancel
+            {t("common.cancel")}
           </button>
           <button
             onClick={save}
             disabled={!memberIds.length}
             className="flex-1 rounded-lg bg-accent py-2 text-[14px] font-medium text-white hover:brightness-110 disabled:opacity-40"
           >
-            Save{memberIds.length ? ` · ${memberIds.length} ${memberIds.length === 1 ? "bot" : "bots"}` : ""}
+            {!memberIds.length ? t("common.save") : memberIds.length === 1 ? t("room.members.saveOne") : t("room.members.saveMany", { count: memberIds.length })}
           </button>
         </div>
       </div>

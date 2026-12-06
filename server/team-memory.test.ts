@@ -21,6 +21,15 @@ afterEach(async () => {
 });
 
 describe("propose", () => {
+  it("refuses an over-long field and says how to send it again, naming the limit", () => {
+    expect(() => memory.propose("", { kind: "term", name: "OMB", detail: "x".repeat(601) }, source))
+      .toThrow("detail is over its 600-character limit, so nothing was done. Keep the fact, its context and why it matters, then send it again.");
+    expect(() => memory.propose("", { kind: "term", name: "x".repeat(121), detail: "ok" }, source)).toThrow("name is over its 120-character limit");
+    expect(() => memory.propose("", { kind: "term", name: "OMB", detail: "ok", aliases: ["x".repeat(121)] }, source)).toThrow("one of the aliases is over its 120-character limit");
+    expect(() => memory.propose("", { kind: "term", name: "  ", detail: "ok" }, source)).toThrow("name is required");
+    expect(memory.list("")).toEqual([]);
+  });
+
   it.each(["{broken", '{"version":1,"sections":{"Team":[{"invalid":true}]}}'])("preserves an unreadable existing file instead of replacing it: %s", (bytes) => {
     const file = join(dir, "team-memory.json");
     writeFileSync(file, bytes);
@@ -154,6 +163,57 @@ describe("undoAccept", () => {
   });
 });
 
+describe("findAccepted, undoRemove", () => {
+  const accepted = (input: Parameters<TeamMemory["propose"]>[1], section = "") => {
+    const { entry } = memory.propose(section, input, source);
+    memory.resolve(section, entry.id, "accept");
+    return memory.list(section).find((candidate) => candidate.id === entry.id)!;
+  };
+
+  it("finds an accepted entry by its key, else by kind and name, never a pending one or another team's", () => {
+    const colour = accepted({ kind: "decision", name: "Tapa colour", detail: "Amber", key: "tapa/colour" });
+    expect(memory.findAccepted("", { key: "tapa/colour" })?.id).toBe(colour.id);
+    expect(memory.findAccepted("", { key: "wrong/key", kind: "decision", name: "  tapa COLOUR " })?.id).toBe(colour.id);
+    expect(memory.findAccepted("", { kind: "term", name: "Tapa colour" })).toBeUndefined();
+    memory.propose("", { kind: "term", name: "Pending", detail: "not reviewed" }, source);
+    expect(memory.findAccepted("", { kind: "term", name: "Pending" })).toBeUndefined();
+    expect(memory.findAccepted("Other team", { key: "tapa/colour" })).toBeUndefined();
+  });
+
+  it("brings a removed entry back exactly as it was, once", () => {
+    const entry = accepted({ kind: "term", name: "OKR", detail: "The quarter's goals." });
+    memory.remove("", entry.id, entry.revision);
+    const removed = memory.list("", true).find((candidate) => candidate.id === entry.id)!;
+    expect(removed.status).toBe("deleted");
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(true);
+    expect(memory.list("")).toEqual([entry]);
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(false);
+  });
+
+  it("keeps all 50 earlier versions when it brings a removed entry back", () => {
+    let entry = accepted({ kind: "term", name: "OKR", detail: "v0" });
+    for (let version = 1; version <= 50; version++) {
+      const edited = memory.update("", entry.id, { detail: `v${version}` })!;
+      entry = memory.list("").find((candidate) => candidate.id === edited.id)!;
+    }
+    expect(entry.history).toHaveLength(50);
+    memory.remove("", entry.id, entry.revision);
+    const removed = memory.list("", true).find((candidate) => candidate.id === entry.id)!;
+    expect(removed.history).toHaveLength(51);
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(true);
+    expect(memory.list("")).toEqual([entry]);
+  });
+
+  it("does not bring an entry back over a newer one with its key", () => {
+    const entry = accepted({ kind: "term", name: "OKR", detail: "first" });
+    memory.remove("", entry.id, entry.revision);
+    const removed = memory.list("", true).find((candidate) => candidate.id === entry.id)!;
+    accepted({ kind: "term", name: "OKR", detail: "second" });
+    expect(memory.undoRemove("", entry.id, removed.revision!)).toBe(false);
+    expect(memory.list("").map((candidate) => candidate.detail)).toEqual(["second"]);
+  });
+});
+
 describe("resolve, update, remove", () => {
   it("rejects edits that collide with another accepted fact", () => {
     const a = memory.propose("", { kind: "term", name: "Alex", detail: "term" }, source);
@@ -252,6 +312,8 @@ it("rejects stale edits, deletion and pending replacements while retaining the o
   expect(() => memory.remove("", old.id, old.revision)).toThrow(TeamMemoryConflict);
   expect(() => memory.resolve("", next.entry.id, "accept")).toThrow(TeamMemoryConflict);
   expect(memory.list("")[0].history?.[0].detail).toBe("Blue");
+  expect(new TeamMemoryConflict()).toMatchObject({ message: "This department memory changed. Reload it before saving or approving.", errorKey: "serverError.department.memoryChanged" });
+  expect(new TeamMemoryConflict("Another wording")).not.toHaveProperty("errorKey");
 });
 
 it("replaces a keyed decision even when its name changes and preserves its history", () => {

@@ -14,21 +14,18 @@ function expectDirAuto(file: string, marker: string) {
 describe("chat text follows the writer's direction", () => {
   it("sets dir=auto on the chat inputs and previews that were still forced ltr", () => {
     expectDirAuto("BubbleEditor.tsx", "value={draft}");
-    expectDirAuto("OptionCard.tsx", "value={custom}");
-    expectDirAuto("QuestionCard.tsx", "value={draft.custom}");
+    expectDirAuto("AskCard.tsx", "value={value}");
     expectDirAuto("CitationUI.tsx", "value={comment}");
     expectDirAuto("ChatFindBar.tsx", "value={query}");
     expectDirAuto("RawMarkdownToggle.tsx", 'data-testid="raw-markdown-view"');
     expectDirAuto("RoomBulletin.tsx", "value={bulletin.draft}");
-    expectDirAuto("RoomBulletin.tsx", "group.bulletin.split");
+    expectDirAuto("RoomBulletin.tsx", "{preview ||");
     expectDirAuto("room-panel/RoomPanel.tsx", "value={bulletin.draft}");
     expectDirAuto("TaskPicker.tsx", "{localizedTaskTitle(task.title)}");
     expectDirAuto("TaskPicker.tsx", "task.threadId === bot.threadId");
     expectDirAuto("SearchResults.tsx", "line-clamp-2");
 
-    const quotes = source("CitationUI.tsx").match(/<pre dir="auto"[^>]*>\{citation\.quote\}/g) ?? [];
-    expect(quotes).toHaveLength(2);
-    const pins = [source("ChatPinnedBanner.tsx"), source("GroupView.tsx")].map((text) => text.includes('dir="auto" className="truncate text-[13px] text-ink-secondary"'));
-    expect(pins).toEqual([true, true]);
+    expectDirAuto("CitationUI.tsx", "data-citation-quote");
+    expectDirAuto("PinnedMessagesMenu.tsx", "{pin.text}");
   });
 });

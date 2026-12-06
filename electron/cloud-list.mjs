@@ -1,6 +1,7 @@
 // The verified session's `clouds` (contract v1, additive): every Cloud this person owns and every team's Cloud they are
 // in, the account's primary Cloud first. Only the Admin lists a Cloud; a page never names one.
-import { CLOUD_SETUP_STEPS, homeOrigin } from "./cloud-home.mjs";
+import { CLOUD_SETUP_STEPS, homeOrigin, parseCloudPower, parseFormerOrigins } from "./cloud-home.mjs";
+import { parseCloudOperation } from "./cloud-operation.mjs";
 import environments from "./environments.cjs";
 
 export const MAX_CLOUDS = 20;
@@ -18,6 +19,8 @@ const VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/;
 /** Each status as the app's machine summary (cloud-home.mjs CLOUD_MACHINE_STATUSES) reads it; a Cloud still at checkout
  * has none yet, and one offline is opened, so its own screen says it does not answer. */
 const MACHINE_STATUS = Object.freeze({ setting_up: "provisioning", ready: "ready", stopped: "stopped", payment_problem: "payment-problem", ended: "stopped", offline: "ready" });
+/** The statuses of a Cloud that isn't running: its files' day and Remove from list are said only for these. */
+const DEAD = Object.freeze(["ended", "stopped", "payment_problem"]);
 /** How far along each setup step is, for an Admin that names the step only. */
 const STEP_PROGRESS = Object.freeze({ reserving: 0.15, storage: 0.4, starting: 0.65, checking: 0.9 });
 
@@ -55,9 +58,28 @@ function parseCloudEntry(input) {
   const setup = input.status === "setting_up" ? setupOf(input.setup) : null;
   const lastSeenAt = typeof input.lastSeenAt === "number" && Number.isSafeInteger(input.lastSeenAt) && input.lastSeenAt > 0 ? input.lastSeenAt : null;
   const version = typeof input.version === "string" && VERSION.test(input.version) ? input.version : null;
+  // Additive (Oct 30): as `cloud.power`, for a Ready Cloud whose plan sleeps; this app never reaches one the Admin says is asleep.
+  const power = input.status === "ready" ? parseCloudPower(input.power) : null;
+  // Additive (Oct 30): when a Cloud that isn't running has its kept files deleted, and whether its owner may take it off their
+  // list (an Admin with Remove from list says so only for one of their own, in no team, that ended or was never paid for).
+  const deleteAfter = DEAD.includes(input.status) && Number.isSafeInteger(input.deleteAfter) && input.deleteAfter > 0 ? input.deleteAfter : null;
+  const removable = input.removable === true && DEAD.includes(input.status) && managed && input.role === "owner" && teamId === null;
+  const formerOrigins = parseFormerOrigins(input.formerOrigins, origin);
+  // Additive: an operation of the Admin's own has it down now (cloud-operation.mjs), as the session's `cloud.operation`.
+  const operation = managed && ["ready", "setting_up"].includes(input.status) ? parseCloudOperation(input.operation) : null;
   return { id: input.id, name, color: Object.hasOwn(CLOUD_SWATCH_COLORS, input.color) ? input.color : null, role: input.role,
     tier: typeof input.tier === "string" && TIER.test(input.tier) ? input.tier : null, runsOn: input.runsOn, status: input.status, origin, teamId,
-    primary: input.primary, managed, ...(setup ? { setup } : {}), ...(lastSeenAt ? { lastSeenAt } : {}), ...(version ? { version } : {}) };
+    primary: input.primary, managed, ...(formerOrigins.length ? { formerOrigins } : {}), ...(setup ? { setup } : {}), ...(lastSeenAt ? { lastSeenAt } : {}), ...(version ? { version } : {}), ...(power ? { power } : {}),
+    ...(deleteAfter ? { deleteAfter } : {}), ...(removable ? { removable: true } : {}), ...(operation ? { operation } : {}) };
+}
+
+/** What this app says of a listed Cloud it doesn't open, on this computer's own screen (never by its address): it has ended
+ * (stopped too), its checkout wasn't finished, its payment has a problem, or it is being set up. Null for one that opens:
+ * ready, or offline (its own screen then says it doesn't answer). */
+export function cloudState(cloud) {
+  const status = cloud?.status;
+  return status === "ended" || status === "stopped" ? "ended" : status === "checkout" ? "checkout" : status === "payment_problem" ? "payment"
+    : status === "setting_up" ? "setup" : null;
 }
 
 /** An OpenMausBot release as the Admin names it ("0.1.130"), or null: anything else is no version at all. */
@@ -99,6 +121,49 @@ export function parseCloudList(input) {
   return clouds;
 }
 
+/** Why the Admin can't add an organization to a Team plan now: none of the account's runs, the plan has as many as it can,
+ * too many were added in the last hour, or adding them was turned off. */
+export const ORGANIZATION_BLOCKS = Object.freeze(["no_team_plan", "limit", "rate", "off"]);
+/**
+ * The session's `organizations` (contract v1, additive): the Team plan this account pays for whose organizations it runs,
+ * whether one may be added now (else why), and how many it has of how many. Null without one, or from an older Admin.
+ */
+export function parseOrganizations(input) {
+  if (!record(input) || typeof input.planCloudId !== "string" || !CLOUD_ID.test(input.planCloudId) || typeof input.canAdd !== "boolean") return null;
+  if (!Number.isSafeInteger(input.count) || input.count < 0 || !Number.isSafeInteger(input.max) || input.max < 1) return null;
+  const blocked = ORGANIZATION_BLOCKS.includes(input.addBlocked) ? input.addBlocked : null;
+  return { planCloudId: input.planCloudId, canAdd: input.canAdd, ...(blocked && !input.canAdd ? { blocked } : {}), count: input.count, max: input.max };
+}
+
+/** OMB_CLOUD_STOPPED_HOLD_DAYS allows parts of a day, and at most 60. */
+const keptDays = value => value === null ? null : typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 60 ? value : undefined;
+/**
+ * The account's own plan's renewal, from the verified session's raw `clouds`: its primary Cloud, only while the Admin says
+ * this account pays for it and its plan runs (`renewal`), so never a team's Cloud someone else pays for. Null without one,
+ * or from an Admin that doesn't say yet. `cloudId` is for main: Cancel and Keep name the Cloud from here, never from a page.
+ */
+export function parseCloudRenewal(clouds) {
+  if (!Array.isArray(clouds)) return null;
+  const own = clouds.slice(0, MAX_CLOUDS).find(entry => record(entry) && entry.primary === true && record(entry.renewal));
+  if (!own || typeof own.id !== "string" || !CLOUD_ID.test(own.id) || typeof own.renewal.trial !== "boolean") return null;
+  const endsAt = own.renewal.endsAt === null ? null : Number.isSafeInteger(own.renewal.endsAt) && own.renewal.endsAt > 0 ? own.renewal.endsAt : undefined;
+  const kept = keptDays(own.renewal.keptDays), team = typeof own.teamId === "string" ? cleanCloudListName(own.name) : null;
+  if (endsAt === undefined || kept === undefined) return null;
+  return { cloudId: own.id, trial: own.renewal.trial, cancelled: own.cancelAtPeriodEnd === true,
+    renewsAt: Number.isSafeInteger(own.renewsAt) && own.renewsAt > 0 ? own.renewsAt : null, endsAt, keptDays: kept, ...(team ? { team } : {}) };
+}
+
+/** My Cloud as the verified session names it, for knowing it again after it moved to another provider: its address, its id
+ * (the person's own Cloud the list has at that address; null without one), and every address it had before
+ * (`formerOrigins`, the summary's and the list's). Null while the session names no My Cloud. */
+export function myCloudOf(state) {
+  const machine = state?.status === "connected" ? state.machine : null;
+  if (!machine) return null;
+  const origin = machine.origin ?? null;
+  const listed = origin && Array.isArray(state.clouds) ? state.clouds.find(cloud => ownCloud(cloud) && cloud.origin === origin) ?? null : null;
+  return { origin, id: listed?.id ?? null, formerOrigins: [...new Set([...(machine.formerOrigins ?? []), ...(listed?.formerOrigins ?? [])])] };
+}
+
 /** Every Cloud of the person's own besides the primary (My Cloud): each a place of its own, as a team's Cloud is. */
 export function otherOwnClouds(clouds) {
   return Array.isArray(clouds) ? clouds.filter(cloud => ownCloud(cloud) && !cloud.primary) : [];
@@ -108,7 +173,8 @@ export function otherOwnClouds(clouds) {
 export function cloudMachine(cloud) {
   const status = cloud ? MACHINE_STATUS[cloud.status] : undefined;
   if (!status) return null;
-  return { status, ...(cloud.origin ? { origin: cloud.origin } : {}), ...(status === "provisioning" && cloud.setup?.step ? { setup: { step: cloud.setup.step } } : {}) };
+  return { status, ...(cloud.origin ? { origin: cloud.origin } : {}), ...(status === "provisioning" && cloud.setup?.step ? { setup: { step: cloud.setup.step } } : {}),
+    ...(cloud.operation ? { operation: cloud.operation } : {}) };
 }
 
 /** How far along a setup step is (0 to 1). */
@@ -135,4 +201,36 @@ export function listedColors(clouds) {
 /** A Cloud of the person's own besides My Cloud, as a saved place (environments.cjs withOwnCloud): its id, name, colour and address. */
 export function ownCloudPlaces(clouds) {
   return otherOwnClouds(clouds).filter(cloud => cloud.origin).map(cloud => ({ id: cloud.id, role: cloud.role, name: cloud.name, color: swatchColor(cloud.color), origin: cloud.origin }));
+}
+
+/** The saved places once the session says where the account's own machine is: the place listed as home at another
+ * address was My Cloud before this one, unless that address is one My Cloud had before it moved to another provider: then
+ * the place moves to My Cloud's address with it, keeping its id, name and colour (while none is saved there yet). Another
+ * Cloud's leaves the list when the session's list has it as ended, or not at all; otherwise (still one of the person's
+ * Clouds, or an Admin without the list) it stays, as a place of its own. */
+export function withoutOldCloudHome(saved, state) {
+  const machine = state?.status === "connected" ? state.machine : null;
+  if (!machine?.origin || machine.status === "provisioning") return saved;
+  const clouds = state.clouds, former = myCloudOf(state)?.formerOrigins ?? [];
+  let next = saved;
+  for (const entry of saved.environments) {
+    if (entry.home !== true || entry.origin === machine.origin) continue;
+    if (former.includes(entry.origin) && !next.environments.some(other => other.origin === machine.origin)) {
+      next = { ...next, environments: next.environments.map(candidate => (candidate.id === entry.id ? { ...candidate, origin: machine.origin } : candidate)) };
+      continue;
+    }
+    const listed = Array.isArray(clouds) ? clouds.find(cloud => cloud.origin === entry.origin) ?? null : null;
+    if (Array.isArray(clouds) && (!listed || cloudState(listed) === "ended")) { next = environments.withoutEnvironment(next, entry.id); continue; }
+    const { home: _home, ...rest } = entry;
+    next = { ...next, environments: next.environments.map(candidate => (candidate.id === entry.id ? rest : candidate)) };
+  }
+  return next;
+}
+
+/** The name and colour the Admin lists the account's own machine's Cloud under, for its saved place; null when the
+ * session lists none. */
+export function homeLook(state) {
+  const machine = state?.status === "connected" ? state.machine : null;
+  const listed = machine?.origin && Array.isArray(state.clouds) ? state.clouds.find(cloud => ownCloud(cloud) && cloud.origin === machine.origin) : null;
+  return listed?.name ? { name: listed.name, color: swatchColor(listed.color) } : null;
 }

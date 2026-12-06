@@ -31,7 +31,7 @@ const index = (overrides: Partial<MemoryCapacity> = {}): MemoryCapacity => ({
 describe("MemoryGauge", () => {
   it("always carries the plain sentence about what loads", () => {
     const markup = render(createElement(MemoryGauge, { index: index() }));
-    expect(markup).toContain("only the first 200 lines load each turn");
+    expect(markup).toContain("Only the first 200 lines load each turn");
     expect(markup).toContain('aria-valuenow="20"');
     expect(markup).toContain("bg-accent");
     expect(markup).not.toContain("bg-danger");
@@ -40,7 +40,7 @@ describe("MemoryGauge", () => {
   it("turns red and says how many lines are not being loaded", () => {
     const markup = render(createElement(MemoryGauge, { index: index({ lines: 260, loadedLines: 200, truncated: true }) }));
     expect(markup).toContain("60 lines are not being loaded");
-    expect(markup).toContain("only the first 200 lines load each turn");
+    expect(markup).toContain("Only the first 200 lines load each turn");
     expect(markup).toContain("bg-danger");
     expect(markup).toContain('aria-valuenow="100"');
   });
@@ -171,6 +171,18 @@ describe("MemoryUpkeepCard", () => {
     expect(failed).toContain('role="alert"');
     const off = render(createElement(MemoryUpkeepCard, { enabled: false, status: null, tidying: false, onToggle: noop, onTidy: noop, rooms }));
     expect(off).not.toContain("Learn from group chats");
+  });
+
+  it("shows Learn facts into About me beside upkeep, only while upkeep is on", () => {
+    const aboutMe = { enabled: true, onToggle: noop };
+    const on = render(createElement(MemoryUpkeepCard, { enabled: true, status: null, tidying: false, onToggle: noop, onTidy: noop, aboutMe }));
+    expect(on).toContain("Learn facts into About me");
+    expect(on).toContain("this bot still keeps its own notes and tidies them");
+    expect(on).toContain('aria-label="Learn facts into About me"');
+    const unchecked = render(createElement(MemoryUpkeepCard, { enabled: true, status: null, tidying: false, onToggle: noop, onTidy: noop, aboutMe: { ...aboutMe, enabled: false } }));
+    expect(unchecked).toMatch(/<button(?=[^>]*aria-label="Learn facts into About me")(?=[^>]*aria-checked="false")[^>]*>/);
+    const off = render(createElement(MemoryUpkeepCard, { enabled: false, status: null, tidying: false, onToggle: noop, onTidy: noop, aboutMe }));
+    expect(off).not.toContain("Learn facts into About me");
   });
 
   it("says under Learn from group chats when this bot's engine can't make the background call, and only then", () => {

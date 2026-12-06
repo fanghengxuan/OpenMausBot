@@ -63,7 +63,7 @@ export function pingWasWarm(read: number, write: number): boolean {
 
 export function createCacheKeepWarm(deps: KeepWarmDeps) {
   const windows = new Map<string, Window>();
-  const lastPing = new Map<string, NonNullable<KeepWarmStatus["last"]>>();
+  const lastPing = new Map<string, { target: KeepWarmTarget; ping: NonNullable<KeepWarmStatus["last"]> }>();
   const stoppedWhy = new Map<string, string>();
   let disposed = false;
 
@@ -128,7 +128,10 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
       return end(w, result.reason);
     }
     const warm = pingWasWarm(result.cacheRead, result.cacheWrite);
-    lastPing.set(w.target.threadId, { at: now, read: result.cacheRead, write: result.cacheWrite, costUsd: result.costUsd });
+    lastPing.set(w.target.threadId, {
+      target: { ...w.target },
+      ping: { at: now, read: result.cacheRead, write: result.cacheWrite, costUsd: result.costUsd },
+    });
     if (!warm) {
       return end(w, `the ping read ${fmtTokens(result.cacheRead)} and wrote ${fmtTokens(result.cacheWrite)} tokens: the cache was already gone`);
     }
@@ -139,7 +142,8 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
   const retryLater = (w: Window, now: number) => {
     disarm(w);
     const untilCold = w.lastRequestAt + CACHE_TTL_MS - now;
-    if (untilCold <= BUSY_RETRY_MS || now + BUSY_RETRY_MS >= w.deadline) return end(w, null);
+    if (untilCold <= BUSY_RETRY_MS) return end(w, "the bot stayed busy until the cache went cold");
+    if (now + BUSY_RETRY_MS >= w.deadline) return end(w, null);
     w.nextPingAt = now + BUSY_RETRY_MS;
     w.pending = deps.after(BUSY_RETRY_MS, () => { void ping(w); });
     deps.changed(w.target);
@@ -158,17 +162,31 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
 
     noteTurnCompleted(target: KeepWarmTarget, turn: { ok: boolean; stopReason?: string | null; contextTokens?: number }): void {
       if (disposed) return;
-      const existing = windows.get(target.threadId);
+      let existing = windows.get(target.threadId);
+      const priorWhy = stoppedWhy.get(target.threadId);
       const hadStopped = stoppedWhy.delete(target.threadId);
       const windowMs = deps.windowMs(target.botId);
       const quiet = (w: Window | undefined) => {
         const hadLast = lastPing.delete(target.threadId);
+        // A turn that failed or came back empty says nothing about why the last window stopped: keep that reason.
+        if (!w && priorWhy && windowMs !== null && (!turn.ok || (turn.contextTokens ?? 0) < MIN_CONTEXT_TOKENS)) {
+          stoppedWhy.set(target.threadId, priorWhy);
+          return;
+        }
         if (w) end(w, null);
         else if (hadStopped || hadLast) deps.changed(target);
       };
       if (windowMs === null || !turn.ok) return quiet(existing);
       if ((turn.contextTokens ?? 0) < MIN_CONTEXT_TOKENS) return quiet(existing);
       if (deps.ineligible(target)) return quiet(existing);
+      const previousPing = lastPing.get(target.threadId);
+      if (previousPing && (previousPing.target.botId !== target.botId || previousPing.target.instanceId !== target.instanceId)) {
+        lastPing.delete(target.threadId);
+      }
+      if (existing && (existing.target.botId !== target.botId || existing.target.instanceId !== target.instanceId)) {
+        end(existing, null);
+        existing = undefined;
+      }
       const now = deps.now();
       const w: Window = existing ?? { target, deadline: 0, lastRequestAt: now, pending: null, nextPingAt: null, inflight: null, paused: false };
       w.target = target;
@@ -197,7 +215,7 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
 
     status(threadId: string): KeepWarmStatus | undefined {
       const w = windows.get(threadId);
-      const last = lastPing.get(threadId);
+      const last = lastPing.get(threadId)?.ping;
       if (w) {
         return {
           state: "warm",

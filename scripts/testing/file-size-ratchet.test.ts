@@ -16,41 +16,35 @@ const HARD_CAP = 2000;
 const LISTED_FROM = 1000;
 
 const LINES: Record<string, number> = {
-  "server/index.ts": 16148,
-  "src/state/store.tsx": 3412,
-  "electron/main.mjs": 3276,
-  "server/store.ts": 2323,
-  "src/components/Sidebar.tsx": 1937,
-  "server/drivers/claude.ts": 2138,
-  "server/drivers/acp/core.ts": 1775,
-  "server/drivers/codex.ts": 1829,
-  "server/routines.ts": 1589,
-  "src/components/ComputerPanel.tsx": 1823,
-  "src/components/RoutineCalendarPage.tsx": 1744,
-  "server/config.ts": 1301,
-  "src/components/ChatView.tsx": 1316,
-  "server/routine-requests.ts": 1484,
-  "src/components/GroupView.tsx": 1225,
-  "src/components/LocalComputerSection.tsx": 1475,
-  "src/components/CursorAvatar.tsx": 1324,
-  "server/skills.ts": 1390,
-  "server/composio.ts": 1091,
-  "server/vps-computer.ts": 1369,
-  "scripts/mcp-server.ts": 1487,
-  "server/boat.ts": 1258,
-  "server/drivers/pi.ts": 1110,
-  "server/container-computer.ts": 1249,
-  "src/components/Composer.tsx": 1023,
-  "src/components/ModelPicker.tsx": 1146,
-  "src/components/PhoneSetupFlow.tsx": 1147,
-  "server/cli.ts": 1080,
-  "src/components/PluginsPanel.tsx": 1034,
-  "server/org-library.ts": 1003,
-  "src/components/AttachmentPreview.tsx": 1044,
+  "server/index.ts": 15152,
+  "src/state/store.tsx": 3251,
+  "electron/main.mjs": 3117,
+  "server/store.ts": 2246,
+  "src/components/Sidebar.tsx": 1639,
+  "server/drivers/claude.ts": 1794,
+  "server/drivers/acp/core.ts": 1514,
+  "server/drivers/codex.ts": 1570,
+  "server/routines.ts": 1544,
+  "src/components/ComputerPanel.tsx": 1778,
+  "src/components/RoutineCalendarPage.tsx": 1455,
+  "server/config.ts": 1191,
+  "src/components/ChatView.tsx": 1180,
+  "server/routine-requests.ts": 1467,
+  "src/components/LocalComputerSection.tsx": 1437,
+  "src/components/CursorAvatar.tsx": 1047,
+  "server/skills.ts": 1338,
+  "server/vps-computer.ts": 1280,
+  "scripts/mcp-server.ts": 1396,
+  "server/boat.ts": 1242,
+  "server/container-computer.ts": 1150,
+  "src/components/PhoneSetupFlow.tsx": 1085,
+  "server/cli.ts": 1052,
+  "server/meetings/meetbot.ts": 1047,
+  "electron/data-dir-lease.node-test.mjs": 846, // the data-folder lease's own tests: many platform cases (Windows probes in data-dir-lease-windows.node-test.mjs)
 };
 
 function sourceFiles(): string[] {
-  const out = execFileSync("git", ["ls-files", "server", "shared", "src", "scripts", "evals", "electron", "companion"], { cwd: ROOT, encoding: "utf8" });
+  const out = execFileSync("git", ["ls-files", "server", "shared", "packages", "src", "scripts", "evals", "electron", "companion"], { cwd: ROOT, encoding: "utf8" });
   return out.split("\n").filter((file) => /\.(ts|tsx|mjs|cjs)$/.test(file))
     .filter((file) => !file.includes(".test.") && !file.includes("/testing/") && !file.includes("goldens") && !file.startsWith("electron/vendor/"));
 }

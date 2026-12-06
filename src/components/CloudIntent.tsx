@@ -5,7 +5,7 @@ import { engineReady } from "@/components/EngineLibrary";
 import { staggerIndex } from "@/components/onboarding/beats/shared";
 import { withViewTransition } from "@/components/onboarding/view-transition";
 import { track } from "@/lib/analytics";
-import { brand } from "@/lib/brand";
+import { productName } from "@/lib/brand";
 import { CLOUD_INTENT_ASKED, CLOUD_INTENT_GIVEN } from "@/lib/cloud-setup";
 import { dismissCloudIntent, markIntentSent, reopenCloudIntent, setPendingIntent, setupMessage, useCloudIntent } from "@/lib/cloud-intent";
 import { cn } from "@/lib/cn";
@@ -15,7 +15,10 @@ import { sendKeyLabel, sendsMessage, useSendKey } from "@/lib/send-key";
 import type { MausMotion, MausState } from "@/lib/mascot";
 import type { OnboardingStatus } from "@/lib/onboarding";
 import type { LocaleKey } from "@/locales";
-import { api, useStore, type Action, type AppState } from "@/state/store";
+import { api, type Action, type AppState } from "@/state/store";
+import { useStoreRef } from "@/state/store-ref";
+import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
+import { randomUuid } from "@/lib/random-uuid";
 
 const IDEAS: Array<{ id: string; icon: LucideIcon; label: LocaleKey; text: LocaleKey }> = [
   { id: "digest", icon: Newspaper, label: "cloudIntent.idea.digest", text: "cloudIntent.idea.digestText" },
@@ -44,7 +47,7 @@ export function startCloudSetup(job: string, state: Pick<AppState, "bots" | "sel
     dispatch({ type: "showChat" });
     dispatch({ type: "select", id: bot.id });
     dispatch({
-      type: "send", botId: bot.id, text, sendId: crypto.randomUUID(), threadId: bot.threadId,
+      type: "send", botId: bot.id, text, sendId: randomUuid(), threadId: bot.threadId,
       onError: () => restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text, attachments: [] }),
     });
   });
@@ -56,7 +59,13 @@ export function startCloudSetup(job: string, state: Pick<AppState, "bots" | "sel
 }
 
 export function CloudIntent() {
-  const { state, dispatch } = useStore();
+  const { ready, record, selectedId } = useStoreSelector((s) => ({
+    ready: s.instances.some(engineReady),
+    record: s.config?.onboarding,
+    selectedId: s.selectedId,
+  }), sameFields);
+  const store = useStoreRef();
+  const dispatch = useStoreDispatch();
   const intent = useCloudIntent();
   const [job, setJob] = useState(intent.pending ?? "");
   const [idea, setIdea] = useState<string | null>(null);
@@ -65,8 +74,7 @@ export function CloudIntent() {
   const box = useRef<HTMLTextAreaElement>(null);
   const token = useRef<HTMLSpanElement>(null);
   const [indent, setIndent] = useState(0);
-  const ready = state.instances.some(engineReady);
-  const record = state.config?.onboarding;
+
   const sendKey = useSendKey();
 
   // One frame late: a motion issued in the avatar's mounting commit is lost.
@@ -89,7 +97,7 @@ export function CloudIntent() {
     if (!text) return;
     track("cloud_intent_submitted", { idea, edited: idea ? text !== t(IDEAS.find((candidate) => candidate.id === idea)!.text) : true });
     rememberIntent(record, [CLOUD_INTENT_ASKED, CLOUD_INTENT_GIVEN], dispatch);
-    if (ready && startCloudSetup(text, state, dispatch)) return;
+    if (ready && startCloudSetup(text, store.state(), dispatch)) return;
     withViewTransition(() => { setPendingIntent(text); reopenCloudIntent(false); });
   };
   const skip = () => {
@@ -110,11 +118,11 @@ export function CloudIntent() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  const arrivedOn = useRef(state.selectedId);
+  const arrivedOn = useRef(selectedId);
   useEffect(() => {
-    if (!arrivedOn.current) arrivedOn.current = state.selectedId;
-    else if (state.selectedId !== arrivedOn.current) dismissCloudIntent();
-  }, [state.selectedId]);
+    if (!arrivedOn.current) arrivedOn.current = selectedId;
+    else if (selectedId !== arrivedOn.current) dismissCloudIntent();
+  }, [selectedId]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (sendsMessage(event.nativeEvent, sendKey)) {
@@ -146,7 +154,7 @@ export function CloudIntent() {
       />
       <div className="stagger relative mx-auto flex w-full max-w-[620px] flex-col px-6 pb-12 pt-[clamp(48px,12vh,128px)]">
         <div className="animate-rise flex justify-center" style={staggerIndex(0)}>
-          <MausAvatar color="green" state={face} motion={motion.kind} motionKey={motion.key} size={64} label={brand().name} />
+          <MausAvatar color="green" state={face} motion={motion.kind} motionKey={motion.key} size={64} label={productName()} />
         </div>
         <h1 className="animate-rise mt-5 text-center text-[24px] font-semibold tracking-[-0.015em] text-ink [text-wrap:balance]" style={staggerIndex(1)}>
           {t("cloudIntent.title")}

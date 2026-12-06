@@ -16,11 +16,28 @@ describe("limitBackupAllowed", () => {
     expect(limitBackupAllowed({ instanceId: "codex", driverKind: "codex" }, { instanceId: "codex-2", driverKind: "codex" })).toBe(false);
   });
 
+  it("never moves an Antigravity account's turn to another Google account at its limit, whatever that account's environment holds", () => {
+    const google = { instanceId: "antigravity", driverKind: "antigravityAgent" };
+    const other = { instanceId: "antigravity-work", driverKind: "antigravityAgent" };
+    expect(limitBackupAllowed(google, other, {})).toBe(false);
+    expect(limitBackupAllowed(google, other, { environment: { ANTHROPIC_API_KEY: "sk-test", OPENAI_API_KEY: "sk-test" } })).toBe(false);
+    expect(limitBackupAllowed(google, other, { access: "api" })).toBe(false);
+    expect(limitBackupAllowed(google, claude)).toBe(true);
+  });
+
   it("allows another engine, or the same engine on a pay-per-use key", () => {
     expect(limitBackupAllowed(claude, { instanceId: "codex", driverKind: "codex" })).toBe(true);
     expect(limitBackupAllowed(claude, { instanceId: "claude-api", driverKind: "claudeAgent" }, { environment: { ANTHROPIC_API_KEY: "sk-test" } })).toBe(true);
     expect(limitBackupAllowed(claude, { instanceId: "claude-api", driverKind: "claudeAgent" }, { access: "api" })).toBe(true);
     expect(limitBackupAllowed(claude, { instanceId: "claude-api", driverKind: "claudeAgent" }, { environment: { ANTHROPIC_API_KEY: " " } })).toBe(false);
+  });
+
+  it("lets a subscription sign-in take over when the engine at its limit is a pay-per-use key", () => {
+    const subscription = { instanceId: "claude-plan", driverKind: "claudeAgent" };
+    expect(limitBackupAllowed(claude, subscription, {}, { environment: { ANTHROPIC_API_KEY: "sk-test" } })).toBe(true);
+    expect(limitBackupAllowed(claude, subscription, {}, { access: "api" })).toBe(true);
+    expect(limitBackupAllowed(claude, subscription, {}, { environment: { ANTHROPIC_API_KEY: " " } })).toBe(false);
+    expect(limitBackupAllowed(claude, subscription, {}, {})).toBe(false);
   });
 });
 
@@ -34,7 +51,7 @@ describe("LimitFailovers", () => {
   afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
   const from = { instanceId: "claude", model: "claude-sonnet-5" };
   const to = { instanceId: "codex", model: "gpt-fake-default" };
-  function fixture(options: { blocked?: number | null; current?: typeof from | null; allowed?: boolean } = {}) {
+  function fixture(options: { blocked?: number | null; current?: typeof from | null; allowed?: boolean; signedOut?: () => boolean } = {}) {
     const dir = mkdtempSync(join(tmpdir(), "omb-limit-failovers-"));
     dirs.push(dir);
     let now = NOW;
@@ -43,7 +60,7 @@ describe("LimitFailovers", () => {
     const switched: LimitFailover[] = [];
     const deps = {
       file: join(dir, "limit-failovers.json"), now: () => now,
-      blockedUntil: () => state.blocked, threadModel: () => state.current,
+      blockedUntil: () => state.blocked, threadModel: () => state.current, signedOut: options.signedOut,
       switchBack: (failover: LimitFailover) => { if (options.allowed === false) return false; switched.push(failover); state.current = failover.from; return true; },
       note: (_threadId: string, line: string) => notes.push(line), engineName: (engine: string) => engine === "claude" ? "Claude" : engine,
     };
@@ -84,6 +101,28 @@ describe("LimitFailovers", () => {
     expect(f.failovers.restore("scout", "t")).toBe(true);
   });
 
+  it("with a reset that had already passed when the limit refused, waits as for no known reset", () => {
+    const f = fixture();
+    f.failovers.record({ botId: "scout", threadId: "t", from, to, resetsAt: NOW - 60_000, at: NOW });
+    expect(f.failovers.list()).toEqual([expect.objectContaining({ resetsAt: null })]);
+    f.at(NOW + 10 * 60_000);
+    expect(f.failovers.restore("scout", "t"), "not back at once on a time that told nothing").toBe(false);
+    f.at(NOW + HOUR + 1);
+    expect(f.failovers.restore("scout", "t")).toBe(true);
+  });
+
+  it("goes back to an AI that was signed out once it is signed in again, saying so", () => {
+    let out = true;
+    const f = fixture({ signedOut: () => out });
+    f.failovers.record({ botId: "scout", threadId: "t", from, to, resetsAt: null, at: NOW, why: "signed-out" });
+    f.at(NOW + 3 * HOUR);
+    expect(f.failovers.restore("scout", "t")).toBe(false);
+    out = false;
+    expect(f.failovers.restore("scout", "t")).toBe(true);
+    expect(f.notes).toEqual(["Claude is signed in again, so this conversation is back on Claude."]);
+    expect(new LimitFailovers(f.deps).list()).toEqual([]);
+  });
+
   it("forgets a thread someone moved to another model, and remembers across a restart", () => {
     const moved = fixture({ current: { instanceId: "opencode", model: "x" } });
     moved.failovers.record({ botId: "scout", threadId: "t", from, to, resetsAt: NOW, at: NOW });
@@ -100,5 +139,33 @@ describe("LimitFailovers", () => {
     f.failovers.record({ botId: "scout", threadId: "t", from, to, resetsAt: NOW + HOUR, at: NOW });
     f.failovers.record({ botId: "scout", threadId: "t", from: to, to: { instanceId: "grok", model: "grok-5" }, resetsAt: NOW + 2 * HOUR, at: NOW });
     expect(f.failovers.list()).toEqual([expect.objectContaining({ from, to: { instanceId: "grok", model: "grok-5" } })]);
+  });
+
+  it("goes back at the next turn when fresh usage released the reset it was waiting on", () => {
+    const limited = { instanceId: "codex", model: "gpt-fake-default" };
+    const f = fixture();
+    f.failovers.record({ botId: "scout", threadId: "t", from: limited, to, resetsAt: NOW + 23 * HOUR, at: NOW });
+    expect(f.failovers.restore("scout", "t")).toBe(false);
+    f.at(NOW + HOUR);
+    expect(f.failovers.recoverHold("codex", NOW + 23 * HOUR + 30_000)).toBe(1);
+    expect(f.failovers.restore("scout", "t")).toBe(true);
+    expect(f.notes).toEqual(["codex's limit has reset, so this conversation is back on codex."]);
+    expect(new LimitFailovers(f.deps).list()).toEqual([]);
+  });
+
+  it("leaves another engine's, another reset's, a signed-out and a meter-only failover alone", () => {
+    const limited = { instanceId: "codex", model: "gpt-fake-default" };
+    const f = fixture();
+    f.failovers.record({ botId: "a", threadId: "a", from: limited, to, resetsAt: NOW + 23 * HOUR, at: NOW });
+    f.failovers.record({ botId: "b", threadId: "b", from: limited, to, resetsAt: NOW + 2 * HOUR, at: NOW });
+    f.failovers.record({ botId: "c", threadId: "c", from: limited, to, resetsAt: null, at: NOW, why: "signed-out" });
+    f.failovers.record({ botId: "d", threadId: "d", from: limited, to, resetsAt: NOW + 23 * HOUR, at: NOW, meter: true });
+    expect(f.failovers.recoverHold("grok", NOW + 23 * HOUR)).toBe(0);
+    expect(f.failovers.recoverHold("codex", NOW + 9 * HOUR)).toBe(0);
+    f.at(NOW + HOUR);
+    expect(f.failovers.recoverHold("codex", NOW + 23 * HOUR)).toBe(1);
+    expect(f.failovers.list().find((row) => row.threadId === "b")?.resetsAt).toBe(NOW + 2 * HOUR);
+    expect(f.failovers.list().find((row) => row.threadId === "c")?.resetsAt).toBeNull();
+    expect(f.failovers.list().find((row) => row.threadId === "d")?.resetsAt).toBe(NOW + 23 * HOUR);
   });
 });

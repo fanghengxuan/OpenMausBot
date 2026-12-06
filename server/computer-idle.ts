@@ -6,8 +6,12 @@ const BUSY_CHECKS_PER_WINDOW = 10;
 export class ComputerIdleTimer {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastActivityAt = 0;
+  /** The end of the longest window any activity asked for. */
+  private quietAt = 0;
   private failures = 0;
   private busySeen = false;
+  /** Bumped by every cancel, so a stop still in flight from an earlier window neither re-arms nor reports. */
+  private generation = 0;
   private idleMs: number;
   private readonly isBusy: () => boolean;
   private readonly suspend: () => Promise<void | "busy">;
@@ -26,20 +30,26 @@ export class ComputerIdleTimer {
     this.onFailure = onFailure;
   }
 
-  touch(): void {
-    this.lastActivityAt = Date.now();
+  /** `windowMs`: this activity's own quiet window, shorter or longer than the timer's; a shorter one never cuts a window
+   * an earlier activity asked for. */
+  touch(windowMs: number = this.idleMs): void {
+    const at = Date.now();
+    this.lastActivityAt = at;
     this.failures = 0;
     this.busySeen = false;
-    this.arm(this.idleMs);
+    this.quietAt = Math.max(this.quietAt, at + checkedIdleMs(windowMs));
+    this.arm(this.quietAt - at);
   }
 
   cancel(): void {
+    this.generation += 1;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 
   setIdleMs(idleMs: number): void {
     this.idleMs = checkedIdleMs(idleMs);
+    this.quietAt = this.lastActivityAt + this.idleMs;
     if (!this.timer) return;
     this.arm(Math.max(0, this.lastActivityAt + this.idleMs - Date.now()));
   }
@@ -61,9 +71,12 @@ export class ComputerIdleTimer {
       this.touch();
       return;
     }
+    const generation = this.generation;
     try {
-      if (await this.suspend() === "busy") this.touch();
+      const outcome = await this.suspend();
+      if (generation === this.generation && outcome === "busy") this.touch();
     } catch (error) {
+      if (generation !== this.generation) return;
       this.failures += 1;
       const retryInMs = Math.min(this.idleMs * 2 ** (this.failures - 1), Math.max(this.idleMs, MAX_RETRY_MS));
       this.onFailure?.(error, retryInMs);

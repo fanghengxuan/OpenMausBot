@@ -1,4 +1,4 @@
-// Every bot reaches every bot on a Team Cloud, end to end. Acme's Support has Scout and Quill, which report to Bob, a
+// Every bot reaches every bot on a Team Cloud whose departments are open to each other, end to end. Acme's Support has Scout and Quill, which report to Bob, a
 // member with a Chief of Staff of his own; Dev has Bolt, which reports to Olive. In Bob's private chat he asks Scout to
 // write to Bolt; Scout asks Bolt and Bolt's answer comes back to that chat, with nothing set up first. The chat stays
 // Bob's alone, his Chief still supervises only his own bots, and nothing from his private chat goes into a room. The
@@ -17,6 +17,7 @@ const ENGINE = `process.env.FAKE_CLAUDE_ROOM_PLAN = process.env.FAKE_CLAUDE_FIXT
 const ASK = "can you write @Bolt please, and ask him if we can upgrade to the latest PHP version?";
 const ANSWER = "Yes: we can upgrade to the latest PHP version. Our code already runs on it.";
 const RELAYED = "Bolt says yes: we can upgrade to the latest PHP version, our code already runs on it.";
+const NAMESAKE_REPLY = "Your tag already reached Olive's inbox.";
 
 type Bot = { id: string; name: string; threadId: string };
 type Message = { role: string; kind?: string; text?: string; tool?: { name: string; ok?: boolean }; threadRef?: { botId: string; threadId: string } };
@@ -36,7 +37,7 @@ const messages = async (token: string, threadId: string) => {
   return { status: read.status, messages: (read.body.messages ?? []) as Message[] };
 };
 const create = async (body: Record<string, unknown>) => {
-  const created = await team.as(olive, "POST", "/api/bots", body);
+  const created = await team.as(olive, "POST", "/api/bots", { visibility: "everyone", ...body });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
   return created.body.bot as Bot;
 };
@@ -50,6 +51,8 @@ beforeAll(async () => {
   team = fx.team!;
   olive = (await team.pair(OLIVE)).token!;
   bob = (await team.pair(BOB)).token!;
+  expect((await team.as(olive, "GET", "/api/sidebar-sections/meta")).body.coordination.reach, "a new Team Cloud starts through Chiefs").toBe("chiefs");
+  expect((await team.as(olive, "PUT", "/api/sidebar-sections/coordination", { reach: "open", enabled: false, mode: "all" })).status).toBe(200);
   scout = await create({ name: "Scout", title: "Support agent", section: "Support", reportsTo: BOB.email });
   quill = await create({ name: "Quill", title: "Support writer", section: "Support", reportsTo: BOB.email });
   bolt = await create({ name: "Bolt", title: "Developer", section: "Dev", reportsTo: OLIVE.email });
@@ -67,6 +70,7 @@ beforeAll(async () => {
         { expectError: true, arguments: { group_id: room.id, bot_ids: ["Bolt"], message: "Bob's PHP question, for the room" } },
         { tool: "post_to_room", expectError: true, arguments: { group_id: room.id, message: "Bob's PHP question, for the room" } },
       ], reply: "That stays here: I can't post your private chat into a room." },
+      { reply: NAMESAKE_REPLY },
     ] },
     [bolt.id]: { reply: ANSWER },
   }));
@@ -124,7 +128,7 @@ it("keeps Bob's Chief supervising only Bob's bots, while it can reach Bolt too",
   expect(mine).toContain("Quill");
   expect(mine).not.toContain("Bolt");
   expect(others).toContain("Bolt");
-  expect(system).toContain("Reaching a bot gives you no authority over it");
+  expect(system).toContain("Reaching a bot outside your team gives you no authority over it");
 }, hostTimeout(90_000));
 
 it("never carries Bob's private chat into a room, by a hand-off or a post", async () => {
@@ -141,4 +145,17 @@ it("never carries Bob's private chat into a room, by a hand-off or a post", asyn
     expect(refused.content![0]!.text).toContain("This is a private chat");
   }
   expect((await messages(olive, room.threadId)).messages).toEqual([]);
+}, hostTimeout(90_000));
+
+it("takes an @ that a teammate and a bot share as the teammate's: the bot hears its name is a person's, and is not named to Scout", async () => {
+  const namesake = await create({ name: "Olive", title: "Marketing writer", section: "Support", reportsTo: BOB.email });
+  const said = (await messages(olive, namesake.threadId)).messages.filter((message) => message.tool?.name.startsWith("notice: Olive is also a person here"));
+  expect(said).toHaveLength(1);
+  const sent = await team.as(bob, "POST", `/api/bots/${scout.id}/messages`, { text: "@Scout ask @Olive to sign off the PHP upgrade", threadId: bobsChat });
+  expect(sent.status, JSON.stringify(sent.body)).toBe(202);
+  await expect.poll(() => turns().some((turn) => turn.botId === scout.id && turn.turnIndex === 3), { timeout: 60_000 }).toBe(true);
+  await expect.poll(settled, { timeout: 20_000 }).toBe(true);
+  const asked = turns().find((turn) => turn.botId === scout.id && turn.turnIndex === 3)!;
+  expect(`${asked.system}\n${JSON.stringify(asked.prompt)}`).not.toContain("The user named these existing teammates");
+  expect(turns().some((turn) => turn.botId === namesake.id), "the bot of that name never ran").toBe(false);
 }, hostTimeout(90_000));

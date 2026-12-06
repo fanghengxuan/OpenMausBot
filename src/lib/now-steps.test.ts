@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import type { Message } from "@/state/store";
-import { nowSteps, quietText, stepLabel } from "./now-steps";
+import { nowSteps, quietText, silenceText, stepLabel } from "./now-steps";
+
+describe("a turn that has gone silent", () => {
+  it("says nothing for the first two minutes, then counts minutes and hours", () => {
+    expect(silenceText(0, 119_000)).toBeUndefined();
+    expect(silenceText(0, 5 * 60_000)).toBe("nothing new for 5 min");
+    expect(silenceText(0, 125 * 60_000)).toBe("nothing new for 2 h");
+  });
+});
 
 let id = 0;
 const ask = (text: string, extra: Partial<Message> = {}): Message => ({ id: `u${++id}`, role: "user", kind: "text", at: id, text, ...extra });
@@ -13,16 +21,16 @@ describe("the Now card's steps", () => {
     const messages = [
       ask("Old question"),
       call("Bash", { ok: true, step: { activity: "command", target: "ls" } }),
-      ask("Find construction leads for Biber"),
-      call("WebSearch", { ok: true, step: { activity: "web", target: "Biber Dammbau" } }),
-      call("WebFetch", { ok: true, step: { activity: "fetch", target: "linkedin.com", detail: "linkedin.com/company/biber" } }),
+      ask("Find construction leads for Acme"),
+      call("WebSearch", { ok: true, step: { activity: "web", target: "Acme construction leads" } }),
+      call("WebFetch", { ok: true, step: { activity: "fetch", target: "linkedin.com", detail: "linkedin.com/company/acme" } }),
       call("Bash", { ok: false }),
       ask("and hurry", { steered: true }),
       call("Bash", { step: { activity: "command", target: "scrape.py", detail: "python3 scrape.py --pages 40" } }),
     ];
     expect(nowSteps(messages, null).map(({ label, state, hover }) => ({ label, state, hover }))).toEqual([
-      { label: "Searched the web for “Biber Dammbau”", state: "done", hover: undefined },
-      { label: "Read linkedin.com", state: "done", hover: "linkedin.com/company/biber" },
+      { label: "Searched the web for “Acme construction leads”", state: "done", hover: undefined },
+      { label: "Read linkedin.com", state: "done", hover: "linkedin.com/company/acme" },
       { label: "Ran a command", state: "failed", hover: undefined },
       { label: "Running scrape.py", state: "now", hover: "python3 scrape.py --pages 40" },
     ]);
@@ -44,6 +52,13 @@ describe("the Now card's steps", () => {
     expect(stepLabel({ name: "Bash", ok: true }, "done")).toBe("Ran a command");
     expect(stepLabel({ name: "Grep", ok: true }, "done")).toBe("Searched files");
     expect(stepLabel({ name: "mcp__agents__ask_bot", ok: true }, "done")).toBe("Asking a teammate");
+  });
+
+  it("says whose own app a step used, running or done", () => {
+    const whose = { person: "Ada", app: "Notion" };
+    expect(stepLabel({ name: "mcp__own_apps__NOTION_SEARCH", ok: true, whose }, "done")).toMatch(/ · using Ada's Notion$/);
+    expect(stepLabel({ name: "mcp__own_apps__NOTION_SEARCH", whose }, "now")).toMatch(/ · using Ada's Notion$/);
+    expect(stepLabel({ name: "mcp__own_apps__NOTION_SEARCH", ok: true }, "done")).not.toContain("using");
   });
 });
 

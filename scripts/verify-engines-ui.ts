@@ -22,17 +22,21 @@ async function requestJson(req: IncomingMessage): Promise<unknown> {
 const instances: InstanceInfo[] = [
   ["claude", "claudeAgent", "Claude", true, "2.1.8"],
   ["codex", "codex", "Codex", true, "0.122.0"],
-  ["grok", "grokAgent", "Grok", true, "grok"],
+  ["grokBuild", "grokBuild", "Grok Build", true, "1.5.3"],
   ["opencode", "opencodeGo", "OpenCode", true, "1.18.25"],
   ["antigravity", "antigravityAgent", "Antigravity", false, "0.1.0"],
   ["kimi", "kimiAgent", "Kimi", false, ""],
   ["droid", "droidAgent", "Droid", false, ""],
-  ["cursor", "cursorAgent", "Cursor", false, ""],
   ["hermes", "hermesAgent", "Hermes", false, ""],
   ["qwen", "qwenAgent", "Qwen", false, ""],
   ["pi", "piAgent", "Pi", false, ""],
+  ["omp", "ompAgent", "OMP", false, ""],
+  ["mistralVibe", "mistralVibeAgent", "Mistral (Vibe)", false, ""],
   ["deepseek", "deepseekAgent", "DeepSeek Harness", false, ""],
   ["githubCopilot", "copilotAgent", "GitHub Copilot", true, "1.0.103"],
+  ["commandCode", "commandCodeAgent", "Command Code", true, "1.88.4"],
+  ["kiro", "kiroAgent", "Kiro", true, "3.1.0"],
+  ["devin", "devinAgent", "Devin", true, "3000.12.59"],
 ].map(([id, driver, name, ready, version]) => ({
   instanceId: String(id), driverKind: String(driver), displayName: String(name),
   cliDefault: String(id),
@@ -40,6 +44,7 @@ const instances: InstanceInfo[] = [
   models: { default: "fixture", options: [] },
   install: { command: { darwin: "echo 'Isolated preview — no installation'", linux: "echo 'Isolated preview — no installation'", win32: "echo Isolated preview — no installation" } },
 }));
+instances.find((instance) => instance.instanceId === "omp")!.access = "custom";
 instances[0].snapshot.account = { email: "personal@example.test" };
 instances[0].claudeAccount = { configDir: "", isDefault: true, signInCommand: "echo 'Preview only'", signInShell: "sh" };
 instances[1].authentication = { method: "device-code", signOut: true };

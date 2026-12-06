@@ -1,7 +1,10 @@
+import { isPlaceId } from "@/lib/place-chat";
 import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { Plus, Users, X } from "lucide-react";
-import { openBot, useStore, type Bot } from "@/state/store";
+import { openBot, type Bot } from "@/state/store";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { rankByName } from "@/lib/palette-rank";
+import { imeComposing } from "@/lib/send-key";
 import { useShowThreads } from "@/lib/thread-preferences";
 import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
 import { t } from "@/lib/i18n";
@@ -10,7 +13,6 @@ import { BotAvatar } from "./Avatar";
 
 const MIN_BESIDE_WIDTH = 320;
 const PANEL_WIDTH = 360;
-const ACTION_COUNT = 2;
 
 const GAP = 8;
 export const FLOATING_TOP = 56;
@@ -46,14 +48,16 @@ export function SidebarNewChatPanel({
 }: {
   anchor: HTMLElement | null;
   onClose: () => void;
-  onNewBot: () => void;
+  /** Absent for someone who can't make a bot here. */
+  onNewBot?: () => void;
   onNewGroup: () => void;
   style?: CSSProperties;
 }) {
-  const { state, dispatch } = useStore();
+  const storeBots = useStoreSelector((state) => state.bots);
+  const dispatch = useStoreDispatch();
   const showThreads = useShowThreads();
   const [query, setQuery] = useState("");
-  const [cursor, setCursor] = useState(ACTION_COUNT);
+  const [cursor, setCursor] = useState(onNewBot ? 2 : 1);
   const [place, setPlace] = useState(() => newChatPanelPlacement(null, typeof window === "undefined" ? 0 : window.innerWidth));
   const [maxHeight, setMaxHeight] = useState(() => newChatPanelMaxHeight(typeof window === "undefined" ? 0 : window.innerHeight));
   const rootRef = useRef<HTMLDivElement>(null);
@@ -82,9 +86,9 @@ export function SidebarNewChatPanel({
     selectedRef.current?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
 
-  const bots = rankByName(state.bots.filter((bot) => !bot.hidden), query);
+  const bots = rankByName(storeBots.filter((bot) => !bot.hidden && !isPlaceId(bot.id)), query);
   const actions = [
-    { key: "bot", icon: <Plus size={16} />, label: t("sidebar.newChat.createBot"), run: onNewBot },
+    ...(onNewBot ? [{ key: "bot", icon: <Plus size={16} />, label: t("sidebar.newChat.createBot"), run: onNewBot }] : []),
     { key: "group", icon: <Users size={16} />, label: t("sidebar.newChat.createGroup"), run: onNewGroup },
   ];
   const count = actions.length + bots.length;
@@ -105,7 +109,8 @@ export function SidebarNewChatPanel({
   };
 
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return;
+    // Enter and Escape that pick or cancel an input-method candidate belong to the IME, not to this list or the panel.
+    if (imeComposing(event.nativeEvent)) { event.stopPropagation(); return; }
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setCursor(selected < 0 ? 0 : (selected + 1) % count);
@@ -187,7 +192,7 @@ export function SidebarNewChatPanel({
             </button>
           </div>
         ))}
-        {state.bots.every((bot) => bot.hidden) ? (
+        {storeBots.every((bot) => bot.hidden) ? (
           <div className="px-3 py-4 text-center text-[13px] text-ink-secondary">{t("sidebar.newChannel.emptyHint")}</div>
         ) : bots.length === 0 ? (
           <div className="px-3 py-4 text-center text-[13px] text-ink-secondary">{t("sidebar.newChat.noMatch", { query: query.trim() })}</div>

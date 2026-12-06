@@ -8,22 +8,19 @@ provider charge, deployment, or running OpenMausBot workspace is involved.
 Pass the path to an already installed CLI. These checks never update it.
 
 ```sh
-node --experimental-strip-types scripts/verify-grok-images.ts /absolute/path/to/grok
 node --experimental-strip-types scripts/verify-claude-auth-settings.ts /absolute/path/to/claude
 node --experimental-strip-types scripts/verify-claude-auth-settings.ts /absolute/path/to/claude --api-key
 node --experimental-strip-types scripts/verify-opencode-permissions.ts /absolute/path/to/opencode
 ```
 
-- Grok must deliver the **exact** synthetic PNG bytes to a loopback model.
-  Grok 1.0.25 advertises `image:false` despite accepting native ACP image
-  blocks. OMB enables that verified compatibility path only for official
-  1.0.x runtimes from 1.0.25 onward; other runtimes must negotiate image
-  input normally. The fixture uses a valid 32×32 PNG because Grok rejects
-  images below 8 pixels per axis or 512 total pixels.
 - Claude must complete **two** turns using the selected account's personal
   `apiKeyHelper`, and again with `settings.json`'s API key. All authenticated
   model requests go to the fake local Anthropic endpoint. An unrelated
-  personal SessionStart hook must not run. OMB retains project settings but
+  personal SessionStart hook must not run. The bot's own settings file, kept
+  outside the turn's folder, must run its Stop hook in that folder, and a field
+  in it Claude Code would refuse must not cost the turn its authentication
+  (Claude Code drops a whole settings file over one such field, and the bot's
+  settings ride in OMB's own `--settings` file). OMB retains project settings but
   projects only account authentication from personal settings. Explicit OMB
   credentials/endpoints take precedence as a pair.
 - OpenCode must actually read a synthetic file **outside** its workspace in
@@ -75,7 +72,7 @@ pnpm exec electron scripts/smoke-approval-modes.cjs --ui
 ```
 
 The real server runs under Electron's private utility-process channel with
-fake Claude, Codex, Grok and Antigravity providers. Assertions cover:
+fake Claude, Codex and Antigravity providers. Assertions cover:
 
 - Changing a bot's default to Full leaves existing Ask threads unchanged.
 - Explicitly applying that approved default changes only the selected thread.
@@ -121,5 +118,4 @@ preserves the actual provider error, prevents automatic replay, and explains
 the distinction; it does **not** bypass provider safety or claim to fix an
 unseen deployment refusal. See the [official Codex safety guidance](https://learn.chatgpt.com/docs/agent-approvals-security#safety-monitoring-and-paused-tasks).
 
-Grok's upstream image ingestion is in [its ACP prompt builder](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/session/acp_session_impl/prompt_build.rs).
 Claude's account settings are documented in [Claude Code settings](https://code.claude.com/docs/en/settings).

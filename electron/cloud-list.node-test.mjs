@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { cloudMachine, cloudSetupProgress, listedColors, MAX_CLOUDS, olderRelease, otherOwnClouds, ownCloudPlaces, parseCloudList, releaseVersion, signedInServers, swatchColor } from "./cloud-list.mjs";
+import { cloudMachine, cloudSetupProgress, cloudState, homeLook, listedColors, MAX_CLOUDS, olderRelease, otherOwnClouds, ownCloudPlaces, parseCloudList, parseCloudRenewal, parseOrganizations, releaseVersion, withoutOldCloudHome, signedInServers, swatchColor } from "./cloud-list.mjs";
 import environments from "./environments.cjs";
 import { createHomePlaces } from "./home-places.mjs";
 
@@ -28,6 +28,34 @@ test("the session's Clouds are read strictly: a malformed one is left out whole,
   assert.deepEqual(parseCloudList([cloud({ status: "setting_up", origin: null, setup: { step: "storage", progress: 2 } })])[0].setup, { step: "storage", progress: 1 });
   assert.equal(parseCloudList([cloud({ status: "setting_up", origin: null, setup: { step: "dreaming" } })])[0].setup, undefined);
   assert.equal(parseCloudList([cloud({ status: "ready", setup: { step: "storage" } })])[0].setup, undefined, "only while it is set up");
+});
+
+test("each Cloud's `power` as the Admin says it of a Ready Cloud whose plan sleeps; anything malformed, or on a Cloud not Ready, is none", () => {
+  const power = { state: "asleep", since: 1_761_000_000_000, sleeps: true };
+  assert.deepEqual(parseCloudList([cloud({ power })])[0].power, power);
+  assert.deepEqual(parseCloudList([cloud({ power: { ...power, state: "waking", extra: 1 } })])[0].power, { ...power, state: "waking" });
+  for (const bad of [{ ...power, state: "dozing" }, { ...power, sleeps: false }, { ...power, since: -1 }, "asleep", null]) {
+    assert.equal(parseCloudList([cloud({ power: bad })])[0].power, undefined, JSON.stringify(bad));
+  }
+  assert.equal(parseCloudList([cloud({ status: "stopped", power })])[0].power, undefined, "only a Ready Cloud sleeps or wakes");
+});
+
+test("a Cloud that isn't running: the day its kept files go, and whether its owner may take it off their list, only as the Admin says it of one that fits", () => {
+  const day = 1_762_000_000_000;
+  const [ended] = parseCloudList([cloud({ status: "ended", deleteAfter: day, removable: true })]);
+  assert.deepEqual([ended.deleteAfter, ended.removable], [day, true]);
+  assert.deepEqual(parseCloudList([cloud({ status: "payment_problem", removable: true })])[0].removable, true, "never paid for");
+  for (const [over, why] of [
+    [{ status: "ready", deleteAfter: day, removable: true }, "a running Cloud has neither"], [{ status: "checkout", origin: null, removable: true }, "a checkout that can still be paid"],
+    [{ status: "ended", removable: "yes" }, "only true"], [{ status: "ended", role: "admin", removable: true }, "not their own"],
+    [{ status: "ended", teamId: "team-acme", removable: true }, "a team's Cloud"], [{ status: "ended", deleteAfter: -5 }, "a malformed day"],
+    [{ status: "ended", deleteAfter: "soon" }, "a malformed day"],
+  ]) {
+    const [read] = parseCloudList([cloud(over)]);
+    assert.deepEqual([read.deleteAfter, read.removable], [undefined, undefined], why);
+  }
+  assert.deepEqual(["ended", "stopped", "checkout", "payment_problem", "setting_up", "ready", "offline", undefined].map(status => cloudState(status ? { status } : null)),
+    ["ended", "ended", "checkout", "payment", "setup", null, null, null], "what this app says of each: a Cloud that opens says nothing");
 });
 
 test("a server or computer of the person's own that signed in with their account: read with or without an address, and never a Cloud of theirs", () => {
@@ -151,4 +179,61 @@ test("a release older than the newest one, compared number by number; nothing is
   assert.deepEqual([["0.1.118", "0.1.130"], ["0.1.130", "0.1.130"], ["0.2.0", "0.1.130"], ["0.1", "0.1.1"], ["0.1.9", "0.1.10"]].map(([a, b]) => olderRelease(a, b)), [true, false, false, true, true]);
   for (const [a, b] of [["0.1.118-dev", "0.1.130"], ["0.1.118", null], [null, "0.1.130"], ["main", "0.1.130"], ["0.1.118", "latest"]]) assert.equal(olderRelease(a, b), false, `${a} ${b}`);
   assert.deepEqual(["0.1.130", null, "", "<b>", 7].map(releaseVersion), ["0.1.130", null, null, null, null]);
+});
+
+test("the plan's renewal is the account's own primary Cloud's, only as the Admin says it; anything malformed is none", () => {
+  const id = "3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b", own = { id, name: "My Cloud", role: "owner", teamId: null, primary: true, renewsAt: 1_900_000_000_000,
+    cancelAtPeriodEnd: false, renewal: { trial: false, endsAt: null, keptDays: 1 } };
+  const member = { id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d", name: "Acme", role: "member", teamId: "t", primary: false, renewsAt: null, cancelAtPeriodEnd: false };
+  assert.deepEqual(parseCloudRenewal([member, own]), { cloudId: id, trial: false, cancelled: false, renewsAt: 1_900_000_000_000, endsAt: null, keptDays: 1 });
+  assert.deepEqual(parseCloudRenewal([{ ...own, cancelAtPeriodEnd: true, renewsAt: null, renewal: { trial: true, endsAt: 1_900_000_000_000, keptDays: 0.5 } }]),
+    { cloudId: id, trial: true, cancelled: true, renewsAt: null, endsAt: 1_900_000_000_000, keptDays: 0.5 });
+  // A Team Cloud the account pays for names its team, which stops with it.
+  assert.equal(parseCloudRenewal([{ ...own, name: " Acme   Studio ", teamId: "t" }]).team, "Acme Studio");
+  assert.equal(parseCloudRenewal([{ ...own, renewal: { ...own.renewal, keptDays: null } }]).keptDays, null);
+  for (const clouds of [undefined, null, "clouds", {}, [], [member], [{ ...own, primary: false }], [{ ...own, renewal: undefined }], [{ ...own, renewal: null }],
+    [{ ...own, id: "../not-a-cloud" }], [{ ...own, id: 7 }], [{ ...own, renewal: { ...own.renewal, trial: "yes" } }], [{ ...own, renewal: { ...own.renewal, endsAt: -1 } }],
+    [{ ...own, renewal: { ...own.renewal, keptDays: 61 } }], [{ ...own, renewal: { ...own.renewal, keptDays: "1" } }]]) {
+    assert.equal(parseCloudRenewal(clouds), null, JSON.stringify(clouds)?.slice(0, 80));
+  }
+});
+
+test("the session's organizations: the Team plan this account runs them for, whether ＋ may add one now and why not; anything else is none", () => {
+  const plan = { planCloudId: "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", canAdd: true, count: 3, max: 10, seats: { used: 9, limit: 20 } };
+  assert.equal(parseOrganizations(undefined), null, "an older Admin, or no Team plan of this account's: no New organization");
+  assert.deepEqual(parseOrganizations(plan), { planCloudId: plan.planCloudId, canAdd: true, count: 3, max: 10 }, "its seats are the Cloud page's, not the app's");
+  assert.deepEqual(parseOrganizations({ ...plan, canAdd: false, addBlocked: "limit", count: 10 }), { planCloudId: plan.planCloudId, canAdd: false, blocked: "limit", count: 10, max: 10 });
+  assert.deepEqual(parseOrganizations({ ...plan, canAdd: false, addBlocked: "mystery" }), { planCloudId: plan.planCloudId, canAdd: false, count: 3, max: 10 }, "a reason this app doesn't know is none");
+  assert.deepEqual(parseOrganizations({ ...plan, addBlocked: "limit" }), { planCloudId: plan.planCloudId, canAdd: true, count: 3, max: 10 }, "a reason only counts while adding is closed");
+  for (const bad of [null, "x", [], { ...plan, planCloudId: "../x" }, { ...plan, planCloudId: 7 }, { ...plan, canAdd: "yes" }, { ...plan, count: -1 }, { ...plan, count: 1.5 },
+    { ...plan, max: 0 }, { ...plan, max: "10" }]) assert.equal(parseOrganizations(bad), null, JSON.stringify(bad));
+});
+
+test("once the account's machine is elsewhere, the place listed as home before leaves home: gone when the list has it ended or not at all, kept as a place of its own otherwise", () => {
+  const old = "https://omb-u-old.fly.dev", now = "https://omb-u-new.fly.dev";
+  const garage = { id: "g", kind: "remote", name: "Garage", origin: "https://garage.example.test" };
+  const saved = { environments: [{ id: "old", kind: "remote", name: "My Cloud", origin: old, home: true }, garage], activeId: "old" };
+  const at = (clouds) => ({ status: "connected", machine: { status: "ready", origin: now }, clouds });
+  const ended = withoutOldCloudHome(saved, at([cloud({ id: "c-old", name: "Delete Me", origin: old, status: "ended" }), cloud({ id: "c-new", name: "Anagama", origin: now, primary: true })]));
+  assert.deepEqual(ended.environments, [garage], "the ended one leaves the list");
+  assert.equal(ended.activeId, environments.LOCAL_ID, "and the window comes back to this computer when it was open there");
+  assert.deepEqual(withoutOldCloudHome(saved, at([cloud({ id: "c-new", origin: now, primary: true })])).environments, [garage], "one the list no longer has leaves too");
+  const alive = withoutOldCloudHome(saved, at([cloud({ id: "c-old", name: "Studio", origin: old }), cloud({ id: "c-new", origin: now, primary: true })]));
+  assert.deepEqual(alive.environments, [{ id: "old", kind: "remote", name: "My Cloud", origin: old }, garage], "still theirs: kept, but no longer home");
+  assert.deepEqual(withoutOldCloudHome(saved, at(undefined)).environments, [{ id: "old", kind: "remote", name: "My Cloud", origin: old }, garage], "an Admin without the list: kept, but no longer home");
+  assert.equal(withoutOldCloudHome(saved, { status: "connected", machine: { status: "ready", origin: old }, clouds: [] }), saved, "home where the machine is: nothing changes");
+  for (const state of [{ status: "signed-out" }, { status: "connected", machine: null }, { status: "connected", machine: { status: "provisioning", origin: now } }, null]) {
+    assert.equal(withoutOldCloudHome(saved, state), saved, JSON.stringify(state));
+  }
+  const none = { environments: [garage], activeId: environments.LOCAL_ID };
+  assert.equal(withoutOldCloudHome(none, at([])), none);
+});
+
+test("the saved place of My Cloud takes the name and colour the Admin lists it under", () => {
+  const now = "https://omb-u-new.fly.dev";
+  const at = (clouds) => ({ status: "connected", machine: { status: "ready", origin: now }, clouds });
+  assert.deepEqual(homeLook(at([cloud({ id: "c-new", name: "Anagama", color: "rose", origin: now, primary: true })])), { name: "Anagama", color: "red" });
+  assert.equal(homeLook(at([cloud({ id: "c-new", name: "Anagama", origin: now, primary: true, role: "member" })])), null, "only the person's own");
+  assert.equal(homeLook(at(undefined)), null);
+  assert.equal(homeLook({ status: "signed-out" }), null);
 });

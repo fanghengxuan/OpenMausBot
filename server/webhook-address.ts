@@ -14,7 +14,7 @@ export interface AddressAsk {
   outsideDriven: boolean;
 }
 
-export type WebhookAddress = { url: string; endpoint: string; bearer: string; note: string } | { unavailable: string };
+export type WebhookAddress = { url: string; endpoint: string; githubUrl: string; bearer: string; note: string } | { unavailable: string };
 
 const LOOPBACK = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\//u;
 
@@ -37,12 +37,13 @@ export function webhookAddress(webhooks: Pick<WebhookManager, "currentSecret">, 
   return {
     url: credential.url,
     endpoint: credential.endpointUrl,
+    githubUrl: `${credential.endpointUrl}/github`,
     bearer: credential.secret,
-    note: `Paste url into the setup of the app that sends to this automation, and nowhere else: never repeat it in chat, notes, files or messages to other bots. An app that can't take the full address sends to endpoint with the header "Authorization: Bearer <bearer>".${local}`,
+    note: `Paste url into the setup of the app that sends to this automation, and nowhere else: never repeat it in chat, notes, files or messages to other bots. An app that can't take the full address sends to endpoint with the header "Authorization: Bearer <bearer>". For GitHub, use githubUrl as Payload URL, application/json as Content type, and bearer as Secret. Do not append /github to url or Copy address; those may contain the secret. Obtain bearer separately from this private tool result. Select the requested GitHub events; put action and branch conditions in the automation's instructions.${local}`,
   };
 }
 
-/** The address for a create_trigger result or a list_triggers request: the address, or why this turn does not get it. */
+/** The address for a trigger create result or a trigger_info request: the address, or why this turn does not get it. */
 export function addressFor(ask: AddressAsk, webhooks: Pick<WebhookManager, "currentSecret">, id: string, baseUrl: string):
   { address: WebhookAddress } | { addressRefused: string } | Record<string, never> {
   const refused = addressRefusal(ask);

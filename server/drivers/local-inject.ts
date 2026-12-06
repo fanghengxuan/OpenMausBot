@@ -1,10 +1,11 @@
-// Shared local-host inject: probe oMLX / Ollama / EXO / LM Studio / Unsloth, list what they serve
+// Shared local-host inject: probe oMLX / Ollama / EXO / LM Studio / Unsloth / Rapid-MLX, list what they serve
 // under Custom, and decode a pick into a host + API id.
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { ModelCatalog } from "../contracts.ts";
+import type { ModelCatalog, ProviderInstance } from "../contracts.ts";
+import { isContextName, pickedName, servedModel, serveWithWindow } from "./ollama-context.ts";
 
 export interface LocalHost {
   id: string;
@@ -22,6 +23,7 @@ export const LOCAL_HOSTS: LocalHost[] = [
   { id: "lmstudio", label: "LM Studio", baseUrl: "http://127.0.0.1:1234/v1", apiKey: "lm-studio" },
   { id: "unsloth", label: "Unsloth", baseUrl: "http://127.0.0.1:8888/v1", apiKeyEnv: "UNSLOTH_STUDIO_AUTH_TOKEN" },
   { id: "unsloth_api", label: "Unsloth", baseUrl: "http://127.0.0.1:8888/v1", apiKeyEnv: "UNSLOTH_STUDIO_AUTH_TOKEN" },
+  { id: "rapid_mlx", label: "Rapid-MLX", baseUrl: "http://127.0.0.1:8000/v1", apiKey: "rapid-mlx", apiKeyEnv: "RAPID_MLX_API_KEY" },
 ];
 
 export const INJECT_SEP = "::";
@@ -49,8 +51,10 @@ export function contextWindowsFromPs(extra: unknown): Map<string, number> {
     const id = typeof row.model === "string" ? row.model : typeof row.name === "string" ? row.name : null;
     const ctx = typeof row.context_length === "number" && Number.isFinite(row.context_length) && row.context_length > 0 ? row.context_length : null;
     if (id && ctx) {
+      const picked = pickedName(id);
       out.set(id, ctx);
-      const baseId = id.split(":")[0]!;
+      out.set(picked, ctx);
+      const baseId = picked.split(":")[0]!;
       const current = out.get(baseId);
       out.set(baseId, current === undefined ? ctx : Math.min(current, ctx));
     }
@@ -62,14 +66,42 @@ export function encodeInjectId(host: string, model: string): string {
   return `${host}${INJECT_SEP}${model}`;
 }
 
+const isOllamaHost = (host: string) => host === "ollama" || host === "local_ollama";
+const hostOrigin = (host: LocalHost) => host.baseUrl.replace(/\/v1\/?$/, "");
+
 export function decodeInjectId(id: string | null | undefined): { host: string; model: string } | null {
   if (!id) return null;
   const sep = id.indexOf(INJECT_SEP);
   if (sep <= 0) return null;
   const host = id.slice(0, sep);
   const model = id.slice(sep + INJECT_SEP.length);
-  if (!HOST_BY_ID.has(host) || !MODEL_ID.test(model)) return null;
-  return { host, model };
+  const known = HOST_BY_ID.get(host);
+  if (!known || !MODEL_ID.test(model)) return null;
+  // Every engine reads the model it sends from here, so all of them use the name that carries the window.
+  return { host, model: (isOllamaHost(host) ? servedModel(hostOrigin(known), model)?.model : undefined) ?? model };
+}
+
+/** The window a local pick will run with, once its turn has decided it. */
+export function injectedContextWindow(id: string | null | undefined): number | undefined {
+  const sep = id?.indexOf(INJECT_SEP) ?? -1;
+  if (sep <= 0) return undefined;
+  const known = HOST_BY_ID.get(id!.slice(0, sep));
+  return known && isOllamaHost(known.id) ? servedModel(hostOrigin(known), id!.slice(sep + INJECT_SEP.length))?.window : undefined;
+}
+
+/** Before a turn on an Ollama pick, settle the name that carries its window. */
+export function withLocalContext(instance: ProviderInstance): ProviderInstance {
+  const adapter = instance.adapter;
+  (instance as { adapter: ProviderInstance["adapter"] }).adapter = {
+    ...adapter,
+    sendTurn: async (input) => {
+      const sep = input.model?.indexOf(INJECT_SEP) ?? -1;
+      const host = sep > 0 ? HOST_BY_ID.get(input.model!.slice(0, sep)) : undefined;
+      if (host && isOllamaHost(host.id)) await serveWithWindow(hostOrigin(host), input.model!.slice(sep + INJECT_SEP.length));
+      return adapter.sendTurn(input);
+    },
+  };
+  return instance;
 }
 
 export function localHost(id: string): LocalHost | undefined {
@@ -172,7 +204,7 @@ function readUnslothKey(env: Record<string, string | undefined>): string | null 
   }
 }
 
-function idsFromModelsPayload(payload: unknown): string[] {
+function idsFromModelsPayload(payload: unknown, ownedBy?: string): string[] {
   const records = Array.isArray(payload)
     ? payload
     : payload && typeof payload === "object" && Array.isArray((payload as { data?: unknown }).data)
@@ -181,12 +213,20 @@ function idsFromModelsPayload(payload: unknown): string[] {
         ? (payload as { models: unknown[] }).models
         : [];
   return records.flatMap((record) => {
+    if (ownedBy) {
+      if (!record || typeof record !== "object") return [];
+      const row = record as { owned_by?: unknown; capabilities?: unknown };
+      if (row.owned_by !== ownedBy) return [];
+      // Rapid-MLX also serves embedding and rerank models; only chat models are picks.
+      if (!Array.isArray(row.capabilities) || !row.capabilities.includes("text")) return [];
+    }
     if (typeof record === "string") return MODEL_ID.test(record) ? [record] : [];
     if (!record || typeof record !== "object") return [];
     const id = (record as { id?: unknown; name?: unknown }).id ?? (record as { name?: unknown }).name;
     if (typeof id !== "string" || !MODEL_ID.test(id)) return [];
     const low = id.toLowerCase();
-    if (low.includes("embed") || low.includes("bge-") || low.includes("nomic")) return [];
+    // Our own names for a model's window are that model, not another one to pick.
+    if (isContextName(id) || (!ownedBy && (low.includes("embed") || low.includes("bge-") || low.includes("nomic")))) return [];
     return [id];
   });
 }
@@ -201,10 +241,25 @@ async function timedJson(
   const timer = setTimeout(() => controller.abort(), 1200);
   timer.unref?.();
   try {
-    const response = await fetchImpl(url, {
+    const rapidMlx = host.id === "rapid_mlx";
+    let response = await fetchImpl(url, {
       signal: controller.signal,
-      headers: { Authorization: `Bearer ${hostApiKey(host, env)}` },
+      ...(rapidMlx ? { redirect: "manual" as const } : { headers: { Authorization: `Bearer ${hostApiKey(host, env)}` } }),
     });
+    if (rapidMlx && response.status === 401 && env.RAPID_MLX_API_KEY) {
+      const healthResponse = await fetchImpl(`${anthropicBaseUrl(host)}/health`, { signal: controller.signal, redirect: "manual" });
+      if (!healthResponse.ok) return null;
+      const health: unknown = await healthResponse.json();
+      if (!health || typeof health !== "object" || Array.isArray(health)) return null;
+      const row = health as Record<string, unknown>;
+      if (typeof row.ready !== "boolean" || typeof row.model_loaded !== "boolean" ||
+          typeof row.engine_type !== "string" || !("model_lifecycle" in row)) return null;
+      response = await fetchImpl(url, {
+        signal: controller.signal,
+        redirect: "manual",
+        headers: { Authorization: `Bearer ${env.RAPID_MLX_API_KEY}` },
+      });
+    }
     if (!response.ok) return null;
     return await response.json();
   } catch {
@@ -217,7 +272,8 @@ async function timedJson(
 export function loadedIdsFromPayloads(_host: LocalHost, catalog: unknown, extra: unknown): Set<string> {
   const loaded = new Set<string>();
   const catalogIds = new Set(idsFromModelsPayload(catalog));
-  const add = (id: string) => {
+  const add = (raw: string) => {
+    const id = pickedName(raw);
     const base = id.split(":")[0]!;
     if (catalogIds.size && !catalogIds.has(id) && !catalogIds.has(base)) return;
     if (!MODEL_ID.test(id)) return;
@@ -328,9 +384,12 @@ export function lmStudioV1Catalog(
 export async function probeLocalInjects(
   env: Record<string, string | undefined> = process.env,
   fetchImpl: typeof fetch = fetch,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<InjectedModel[]> {
   const seenHosts = new Set<string>();
   const hosts = LOCAL_HOSTS.filter((host) => {
+    // Rapid-MLX runs only on a Mac, so nothing else asks port 8000 (a common port for other local servers).
+    if (host.id === "rapid_mlx" && platform !== "darwin") return false;
     const key = host.baseUrl.replace(/\/$/, "");
     if (seenHosts.has(key)) return false;
     seenHosts.add(key);
@@ -349,6 +408,9 @@ export async function probeLocalInjects(
       ]);
       const native = host.id === "lmstudio" ? lmStudioV1Catalog(nativePayload) : null;
       if (native) return { host, ids: native.ids, loaded: native.loaded, windows: native.windows };
+      if (host.id === "rapid_mlx") {
+        return { host, ids: idsFromModelsPayload(catalog, "rapid-mlx"), loaded: new Set<string>(), windows: new Map<string, number>() };
+      }
       const catalogIds = catalog ? idsFromModelsPayload(catalog) : [];
       const extraIds = extra ? idsFromModelsPayload(extra) : [];
       const loaded = loadedIdsFromPayloads(host, catalog ?? extra, extra);
@@ -377,11 +439,14 @@ export async function mergeLocalInject(
   catalog: ModelCatalog,
   env: Record<string, string | undefined> = process.env,
   fetchImpl: typeof fetch = fetch,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<ModelCatalog> {
   const vitest = env.VITEST ?? process.env.VITEST;
   const probe = env.OPENMAUSBOT_PROBE_LOCAL_INJECT ?? process.env.OPENMAUSBOT_PROBE_LOCAL_INJECT;
   if (vitest === "true" && probe !== "1") return catalog;
-  const extras = await probeLocalInjects(env, fetchImpl);
+  // An engine's own config lists whatever it was last told to run, which may be a name that carries a window.
+  catalog = { ...catalog, options: catalog.options.filter((option) => !isContextName(option.id)) };
+  const extras = await probeLocalInjects(env, fetchImpl, platform);
   if (!extras.length) return catalog;
   const liveApiIds = new Set(extras.map((extra) => extra.model));
   const options = catalog.options
@@ -434,5 +499,10 @@ export function applyClaudeInject(
   env.ANTHROPIC_AUTH_TOKEN = key;
   env.ANTHROPIC_API_KEY = key;
   env.ANTHROPIC_MODEL = inject.model;
+  // Claude Code 2.1.322 opens the system prompt with a billing line whose hash and prompt id change every request, so a
+  // local server reuses none of its prompt cache and re-reads the whole prompt each call; this flag leaves the line out.
+  env.CLAUDE_CODE_ATTRIBUTION_HEADER = "0";
+  const window = injectedContextWindow(modelId);
+  if (window) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(window);
   return { model: inject.model, injected: true };
 }

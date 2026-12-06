@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
 import { freePortBlock } from "./testing/ports.ts";
 import { SessionRegistry } from "./sessions.ts";
@@ -26,7 +27,7 @@ let pairedToken: string;
 let fixtureEnv: NodeJS.ProcessEnv;
 let policyBotId: string | undefined;
 const policyEvidence: unknown[] = [];
-const state = (role: string | null = "admin", outage = false, license: { features?: string[]; expiresAt?: string; invalid?: boolean } = {}) => writeFileSync(stateFile, JSON.stringify({ role, outage, license }));
+const state = (role: string | null = "admin", outage = false, license: { features?: string[]; expiresInMs?: number; invalid?: boolean } = {}) => writeFileSync(stateFile, JSON.stringify({ role, outage, license }));
 
 function call(path: string, options: { method?: string; cookie?: string; token?: string; local?: boolean; body?: unknown } = {}) {
   return new Promise<{ status: number; body: any; cookies: string[]; location?: string; contractVersion?: string | string[] }>((resolve, reject) => {
@@ -109,7 +110,7 @@ beforeAll(async () => {
     export function register() {
       const { license } = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, 'utf8'));
       if (license.invalid) throw new Error('invalid fixture license');
-      return { customer: 'Fixture', features: license.features ?? ['admin'], expiresAt: license.expiresAt ?? null };
+      return { customer: 'Fixture', features: license.features ?? ['admin'], expiresAt: license.expiresInMs === undefined ? null : new Date(Date.now() + license.expiresInMs).toISOString() };
     }
     export function createWorkspaceAccess(options) {
       return create({ ...options, fetchImpl: async (url, init) => {
@@ -179,6 +180,30 @@ describe("hosted bridge in the full server", () => {
     expect((await call("/api/auth/session", { cookie: memberCookie })).body).toMatchObject({ scopes: ["client"], hosted: true });
     expect((await call("/api/auth/sessions", { cookie: memberCookie })).status).toBe(403);
   });
+  it("keeps an Azure Live call to a workspace admin, in plain words, and never takes a local request for one", async () => {
+    state();
+    const botId = await policyBot();
+    const admin = await login();
+    const start = (options: { cookie?: string; local?: boolean }) => call("/api/live/session", { method: "POST", body: { botId, sdp: "v=0\r\n", client: "web" }, ...options });
+    const refusal = "Live calls here go through Azure OpenAI, so only an admin or the owner of this server can start one. Ask an admin if you need a call.";
+    expect((await call("/api/live/settings", { method: "PATCH", cookie: admin, body: { provider: "azure", azureEndpoint: "https://fixture.openai.azure.com", azureDeployment: "fixture-dep" } })).status).toBe(200);
+    try {
+      // No key is saved: past the limit, the call stops at the setup prompt and nothing leaves this machine.
+      expect(await start({ cookie: admin })).toMatchObject({ status: 409, body: { needsKey: true } });
+      // This fixture runs with OMB_LOOPBACK_TRUST=owner, an operator's override: every bot's shell is a local caller too.
+      expect(await start({ local: true })).toMatchObject({ status: 403, body: { error: refusal } });
+      state("member");
+      const member = await login();
+      expect(await start({ cookie: member })).toMatchObject({ status: 403, body: { error: refusal } });
+      const seen = (await call("/api/config", { cookie: member })).body.live;
+      expect(seen).toMatchObject({ provider: "azure" });
+      expect(seen).not.toHaveProperty("azureEndpoint");
+      expect(seen).not.toHaveProperty("azureDeployment");
+    } finally {
+      state();
+      expect((await call("/api/live/settings", { method: "PATCH", cookie: await login(), body: { provider: "openai", azureEndpoint: "", azureDeployment: "" } })).status).toBe(200);
+    }
+  });
   it("closes an existing quiet event stream within fifteen seconds of remote revocation", async () => {
     state();
     const cookie = await login();
@@ -187,10 +212,14 @@ describe("hosted bridge in the full server", () => {
       req.on("error", reject); req.end();
     });
     expect(response.statusCode).toBe(200); response.resume();
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/events`, { headers: { host: HOST, origin: `https://${HOST}`, cookie, "x-forwarded-proto": "https" } });
+    const first = await new Promise<string>((resolve, reject) => { ws.once("message", data => resolve(data.toString())); ws.once("error", reject); });
+    expect(JSON.parse(first).frame.kind).toBe("hello");
+    const socketEnded = new Promise<void>(resolve => ws.once("close", () => resolve()));
     const revokedAt = Date.now();
     const ended = new Promise<void>((resolve) => response.on("end", resolve));
     state(null);
-    await ended;
+    await Promise.all([ended, socketEnded]);
     expect(Date.now() - revokedAt).toBeLessThan(15_000);
     expect((await call("/api/auth/session", { cookie })).status).toBe(401);
   }, 17_000);
@@ -304,8 +333,8 @@ describe("hosted bridge in the full server", () => {
     await refuseFullTask();
   }, 25_000);
   it("withdraws hosted readiness the moment the running server's license grace period ends", async () => {
-    // Expired a week ago less eight seconds: inside the 7-day grace, which ends mid-test.
-    state("admin", false, { expiresAt: new Date(Date.now() + 8_000 - 7 * 24 * 60 * 60_000).toISOString() });
+    // Expired 14 days ago less eight seconds: inside the 14-day grace, which ends mid-test.
+    state("admin", false, { expiresInMs: 8_000 - 14 * 24 * 60 * 60_000 });
     await restart({ OMB_ADMIN_MEMBERSHIP: "portal", OMB_SHARED_WORKSPACE_FULL_ACCESS: "1" });
     expect((await call("/api/health/hosted")).status).toBe(200);
     await policyHealth(true);
@@ -367,6 +396,7 @@ describe("hosted bridge in the full server", () => {
     const botId = created.body.bot.id as string;
 
     expect((await call("/api/auth/session", { local: true })).body).toMatchObject({ kind: "loopback", scopes: ["client"], trust: "service" });
+    expect(await call("/api/live/session", { method: "POST", local: true, body: { botId, sdp: "v=0\r\n", client: "web" } })).toMatchObject({ status: 403, body: { error: expect.stringContaining("may only use the service routes") } });
     const health = await call("/api/health", { local: true });
     expect(health.status).toBe(200);
     expect(health.body.capabilities).toMatchObject({ guardedMessages: 1, guardedRequests: 1, sharedWorkspaceFullAccess: 1 });

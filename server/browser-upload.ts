@@ -4,8 +4,9 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { promisify } from "node:util";
 
-import { BROWSER_UPLOAD_MAX_BYTES, FILE_MAX_BYTES } from "../shared/upload-limits.ts";
+import { BROWSER_UPLOAD_MAX_BYTES, FILE_MAX_BYTES, limitMegabytes } from "../shared/upload-limits.ts";
 import { safeFileName } from "./browser/cdp/downloads.ts";
+import { inSecretFolder, SECRET_FILE_REFUSAL } from "./secret-folder.ts";
 
 const MAX_FILES = 10;
 const readChunk = promisify(read), writeChunk = promisify(write);
@@ -39,6 +40,7 @@ export function uploadableFiles(files: unknown, roots: readonly string[]): { fil
     if (!allowed.some((root) => inside(root, real))) {
       return { error: `${file} is not one of this conversation's attachments or in your working folder, so it cannot be uploaded. Ask the person to attach the file.` };
     }
+    if (inSecretFolder(real)) return { error: SECRET_FILE_REFUSAL };
     if (!statSync(real).isFile()) return { error: `${file} is not a file.` };
     resolved.push(real);
   }
@@ -91,7 +93,7 @@ function openUpload(source: string): { input: number; size: number } {
     if (process.platform === "linux" && readlinkSync(`/proc/self/fd/${input}`) !== source) throw new BrowserUploadRefusal(`${source} changed while staging the upload.`);
     const file = fstatSync(input, { bigint: true });
     if (!file.isFile()) throw new BrowserUploadRefusal(`${source} is not a file.`);
-    if (file.size > BigInt(FILE_MAX_BYTES)) throw new BrowserUploadRefusal("Uploads are limited to 25 MiB per file.");
+    if (file.size > BigInt(FILE_MAX_BYTES)) throw new BrowserUploadRefusal(`Uploads are limited to ${limitMegabytes(FILE_MAX_BYTES)} MiB per file.`);
     return { input, size: Number(file.size) };
   } catch (error) {
     closeSync(input);

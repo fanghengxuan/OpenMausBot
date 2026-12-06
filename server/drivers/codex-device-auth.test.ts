@@ -23,6 +23,8 @@ if (args.join(' ') === 'login status') {
     process.stderr.write('Logged in using ChatGPT\\n'); process.exit(0);
   } else if (mode === 'api') {
     process.stderr.write('Logged in using an API key - sk-private-token\\n'); process.exit(0);
+  } else if (mode === 'api-configured') {
+    process.stderr.write('API key configured - sk-private-token\\nAuthentication is checked when you send a request.\\n'); process.exit(0);
   } else if (mode === 'unknown-status') {
     process.stderr.write('Unrecognized login status secret-token\\n'); process.exit(0);
   } else { process.stderr.write('Not logged in\\n'); process.exit(1); }
@@ -249,6 +251,11 @@ describe("Codex server-owned device authentication", () => {
     expect(calls()).toHaveLength(1);
   });
 
+  it("does not replace an API key that newer Codex reports as configured", async () => {
+    await expect(create("api-configured").start()).rejects.toThrow("different sign-in method");
+    expect(calls()).toHaveLength(1);
+  });
+
   it("fails closed when login status cannot establish the existing account", async () => {
     await expect(create("unknown-status").start()).rejects.toThrow("could not confirm the existing sign-in");
     expect(calls()).toHaveLength(1);
@@ -282,7 +289,7 @@ describe("Codex server-owned device authentication", () => {
     expect(existsSync(join(home, "calls.jsonl"))).toBe(false);
   });
 
-  it.each([["old", "needs updating"], ["disabled", "Enable device-code login"], ["overflow", "unexpected sign-in response"]])("reports a safe, actionable %s failure", async (mode, message) => {
+  it.each([["old", "needs updating"], ["disabled", "did not allow device code sign-in"], ["overflow", "unexpected sign-in response"]])("reports a safe, actionable %s failure", async (mode, message) => {
     const controller = create(mode);
     await expect(controller.start()).rejects.toThrow(message);
     await controller.cancel();

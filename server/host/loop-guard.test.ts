@@ -136,6 +136,12 @@ describe("loop guard, setting off", () => {
     expect(r.rows).toEqual([]);
   });
 
+  it("never counts Cursor's MCP calls: each arrives titled \"MCP: tool\" with no name or arguments", () => {
+    const r = rig({ settings: { enabled: false } });
+    times(25, () => r.play({ title: "MCP: tool" }));
+    expect(r.rows).toEqual([]);
+  });
+
   it("counts a permission ask by its tool and summary, and cuts a long call in the notice", () => {
     const r = rig({ settings: { enabled: false } });
     for (let i = 0; i < 5; i++) r.ask("Bash", "npm   test\n");
@@ -144,6 +150,19 @@ describe("loop guard, setting off", () => {
       "Same call repeated 5× — Bash: npm test — it may be stuck",
       `Same call repeated 5× — tool: cat ${"x".repeat(76)}… — it may be stuck`,
     ]);
+  });
+
+  it("counts MCP calls by their input when the permission summary only names the tool", () => {
+    const title = "Run mcp_searxng_fetch_content";
+    for (const repeated of [false, true]) {
+      const r = rig({ settings: { enabled: false } });
+      times(10, (index) => {
+        r.ask("other", title);
+        r.play({ title, input: JSON.stringify({ url: `https://example.com/page/${repeated ? 0 : index}` }) });
+      });
+      expect(r.notices()).toEqual(repeated ? [5, 10].map((count) =>
+        `Same call repeated ${count}× — tool: ${title} — it may be stuck`) : []);
+    }
   });
 
   it("does nothing about a command that keeps failing the same way, however often, even with a stop count set", () => {
